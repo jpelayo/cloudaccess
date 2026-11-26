@@ -870,10 +870,47 @@ struct FolderView: View {
         // Grayed out only if there's nothing to show for it on this phone.
         let isAvailable = !isOffline || drives.library.hasListing(of: item.path, drive: place.connection.id)
         NavigationLink(value: Place(connection: place.connection, path: item.path)) {
-            Label(item.path.name, systemImage: "folder")
+            // An app or another bundle is still a folder here, since a phone can't open one, but it
+            // says what it is, so nobody takes it for a folder of loose files.
+            switch Self.bundleKind(of: item.path.name) {
+            case .app:
+                Label {
+                    VStack(alignment: .leading) {
+                        Text(verbatim: item.path.name)
+                        Text("Mac app").font(.caption).foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "app.dashed")
+                }
+            case .other:
+                Label {
+                    VStack(alignment: .leading) {
+                        Text(verbatim: item.path.name)
+                        Text("Package").font(.caption).foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "shippingbox")
+                }
+            case nil:
+                Label(item.path.name, systemImage: "folder")
+            }
         }
         .disabled(!isAvailable)
         .opacity(isAvailable ? 1 : 0.4)
+    }
+
+    private enum BundleKind {
+        case app
+        case other
+    }
+
+    /// By its type alone, which needs nothing from the server. The phone only knows a type by its
+    /// name, so a bundle of a type it doesn't know stays a plain folder here.
+    private static func bundleKind(of name: String) -> BundleKind? {
+        let ending = (name as NSString).pathExtension
+        guard BundleShape.isKnownBundleType(ending) else { return nil }
+        return UTType(filenameExtension: ending, conformingTo: .directory)?.conforms(to: .application) == true
+            ? .app : .other
     }
 
     var body: some View {

@@ -43,11 +43,13 @@ public enum Trace {
     ) {
         let isDirectory = (try? contents?.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
         let isFlattened = FlattenedPackage.isFlattened(name)
-        guard isFlattened || isDirectory || type?.conforms(to: .package) == true else { return }
+        // An app arrives as a plain folder, so its name is the only sign of one.
+        let isBundle = type == .folder && BundleShape.isKnownBundleType((name as NSString).pathExtension)
+        guard isFlattened || isDirectory || isBundle || type?.conforms(to: .package) == true else { return }
         let shape = contents == nil ? "none" : (isDirectory ? "folder" : "file")
         let kind = type?.identifier ?? "none"
         sink.logger.notice(
-            "CM_ARRIVED: \(action, privacy: .public) flattened=\(isFlattened, privacy: .public) type=\(kind, privacy: .public) options=\(options, privacy: .public) contents=\(shape, privacy: .public)")
+            "CM_ARRIVED: \(action, privacy: .public) flattened=\(isFlattened, privacy: .public) bundle=\(isBundle, privacy: .public) type=\(kind, privacy: .public) options=\(options, privacy: .public) contents=\(shape, privacy: .public)")
     }
 
     /// The kind of failure and nothing else, so it's safe to keep in a release build, where a

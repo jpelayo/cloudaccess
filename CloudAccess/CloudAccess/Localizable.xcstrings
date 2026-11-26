@@ -5323,6 +5323,76 @@
           }
         }
       }
+    },
+    "Files in it that didn't go: %lld" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivos que no se han enviado: %lld"
+          }
+        }
+      }
+    },
+    "Files waiting their turn: %lld" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivos esperando su turno: %lld"
+          }
+        }
+      }
+    },
+    "Files uploaded: %lld, the last at %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivos subidos: %lld, el último a las %@"
+          }
+        }
+      }
+    },
+    "Files downloaded: %lld, the last at %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivos descargados: %lld, el último a las %@"
+          }
+        }
+      }
+    },
+    "Files deleted: %lld, the last at %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivos eliminados: %lld, el último a las %@"
+          }
+        }
+      }
+    },
+    "Files uploading: %lld, %@ of %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivos subiéndose: %lld, %@ de %@"
+          }
+        }
+      }
+    },
+    "Files downloading: %lld, %@ of %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivos descargándose: %lld, %@ de %@"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

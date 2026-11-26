@@ -15,6 +15,8 @@ public actor FakeRemote: RemoteBackend {
         /// tool writes over the file, so they stay, and the revision says whether they still describe it.
         var details: FileDetails?
         var detailsRevision = 0
+        /// The file's own permission to run, on a server that keeps real permissions.
+        var isRunnable = false
     }
 
     private var entries: [RemotePath: Entry] = [:]
@@ -34,6 +36,9 @@ public actor FakeRemote: RemoteBackend {
     private var briefAbsences: [RemotePath: Int] = [:]
     public private(set) var listingCount = 0
     private var keepsDetails = true
+    private var keepsPermissions = false
+    /// Every change of permission alone that reached the server.
+    public private(set) var permissionWrites = 0
 
     /// Errors here are the ones the real engine gives in the same case. A test that passes because
     /// this one says something the engine never says proves nothing about the app.
@@ -128,12 +133,24 @@ public actor FakeRemote: RemoteBackend {
         let revision = (old?.revision ?? 0) + 1
         entries[path] = Entry(
             kind: .file, content: content, modified: clock, revision: revision,
-            details: old?.details, detailsRevision: old?.detailsRevision ?? 0)
+            details: old?.details, detailsRevision: old?.detailsRevision ?? 0, isRunnable: old?.isRunnable ?? false)
     }
 
     /// Stops keeping file details, like a server that refuses properties.
     public func refuseDetails() {
         keepsDetails = false
+    }
+
+    /// Behaves like SFTP: no file details, and each file's own permissions, which a file being
+    /// replaced keeps and a change of permission alone never reaches.
+    public func keepPermissions() {
+        keepsDetails = false
+        keepsPermissions = true
+    }
+
+    /// Someone on the server made a file runnable, or not, without changing it.
+    public func setRunnable(_ path: RemotePath, _ isRunnable: Bool) {
+        entries[path]?.isRunnable = isRunnable
     }
 
     /// Gives a file details without changing its bytes, as a replayed save does once its file is
@@ -145,7 +162,7 @@ public actor FakeRemote: RemoteBackend {
     /// Records details as a save would, carrying the creation date already recorded forward.
     private func describe(_ path: RemotePath, with details: FileDetails) {
         guard keepsDetails, var entry = entries[path],
-              details.modified != nil || details.created != nil || details.bundleType != nil
+              details.modified != nil || details.created != nil || details.bundleType != nil || details.isExecutable
         else { return }
         var kept = details
         kept.created = entry.details?.created ?? details.created
@@ -204,7 +221,24 @@ public actor FakeRemote: RemoteBackend {
             ownModified: describesContent ? entry.details?.modified : nil,
             created: entry.details?.created,
             checksum: describesContent ? Self.checksum(entry.content) : nil,
-            bundleType: describesContent ? entry.details?.bundleType : nil)
+            bundleType: describesContent ? entry.details?.bundleType : nil,
+            isExecutable: entry.kind == .file
+                && (keepsPermissions ? entry.isRunnable : describesContent && entry.details?.isExecutable == true),
+            linkTarget: linkTarget(path, entry))
+    }
+
+    /// Read as the engine reads one: small text in a `name.rclonelink` file, with no file of the
+    /// link's own name beside it.
+    private func linkTarget(_ path: RemotePath, _ entry: Entry) -> String? {
+        guard entry.kind == .file, LinkFile.isLinkName(path.name),
+              !entry.content.isEmpty, entry.content.count <= LinkFile.longestTarget,
+              let target = String(data: entry.content, encoding: .utf8),
+              !target.contains(where: { "\0\n\r".contains($0) })
+        else { return nil }
+        if let twin = path.parent?.appending(LinkFile.shownName(path.name)), entries[twin] != nil {
+            return nil
+        }
+        return target
     }
 
     private static func checksum(_ content: Data) -> String {
@@ -352,16 +386,50 @@ public actor FakeRemote: RemoteBackend {
                     throw RemoteError.failed(path, "No parent")
                 }
                 put(copy, content: content)
+                givePermissions(copy, details)
                 describe(copy, with: details)
                 try checkResponse()
                 return SaveResult(item: item(path, entry), conflictCopy: copy)
             }
         }
+        let isNew = entries[path] == nil
         put(path, content: content)
+        // A file being replaced keeps the server's permissions, as on SFTP.
+        if isNew {
+            givePermissions(path, details)
+        }
         describe(path, with: details)
         guard let entry = entries[path] else { throw RemoteError.notFound(path) }
         try checkResponse()
         return SaveResult(item: item(path, entry))
+    }
+
+    /// A new file can be run on a server with real permissions when the saving device's copy can.
+    private func givePermissions(_ path: RemotePath, _ details: FileDetails) {
+        if keepsPermissions {
+            entries[path]?.isRunnable = details.isExecutable
+        }
+    }
+
+    public func setExecutable(_ path: RemotePath, to isExecutable: Bool, baseVersion: String?) async throws -> RemoteItem {
+        try check()
+        guard let entry = entries[path] else { throw RemoteError.notFound(path) }
+        // Never sent alone where the server keeps real permissions, nor kept where it keeps no details.
+        guard keepsDetails, !keepsPermissions, entry.kind == .file,
+              item(path, entry).isExecutable != isExecutable
+        else { return item(path, entry) }
+        if item(path, entry).versionID != baseVersion {
+            throw RemoteError.versionMismatch(path)
+        }
+        // Details that no longer describe these bytes keep only what belongs to the file.
+        var described = entry.detailsRevision == entry.revision
+            ? entry.details ?? FileDetails() : FileDetails(created: entry.details?.created)
+        described.isExecutable = isExecutable
+        entries[path]?.details = described
+        entries[path]?.detailsRevision = entry.revision
+        permissionWrites += 1
+        try checkResponse()
+        return item(path, entries[path] ?? entry)
     }
 
     public func createDirectory(_ path: RemotePath) async throws {

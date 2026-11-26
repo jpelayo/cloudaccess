@@ -287,6 +287,7 @@ public final class RemoteEngine: RemoteBackend {
         values.modifiedNs = details.modified.map(Self.nanoseconds)
         values.createdNs = details.created.map(Self.nanoseconds)
         values.bundleType = details.bundleType
+        values.executable = details.isExecutable ? true : nil
         let result: EngineSave = try await Self.call("commit", values, path: path)
         return SaveResult(
             item: result.item.remoteItem(at: path),
@@ -328,6 +329,14 @@ public final class RemoteEngine: RemoteBackend {
         var values = arguments(path: path)
         values.baseVersion = baseVersion
         let _: Empty = try await Self.call("trash", values, path: path)
+    }
+
+    public func setExecutable(_ path: RemotePath, to isExecutable: Bool, baseVersion: String?) async throws -> RemoteItem {
+        var values = arguments(path: path)
+        values.baseVersion = baseVersion
+        values.executable = isExecutable
+        let item: EngineItem = try await Self.call("setExecutable", values, path: path)
+        return item.remoteItem(at: path)
     }
 
     // MARK: Drive upkeep
@@ -651,6 +660,8 @@ private struct Arguments: Encodable {
     var modifiedNs: Int64?
     var createdNs: Int64?
     var bundleType: String?
+    /// Whether the saving device's copy can be run, or the permission a person set.
+    var executable: Bool?
     /// What a download must match, from the file's details.
     var sha256: String?
 }
@@ -749,6 +760,8 @@ private struct EngineItem: Decodable, Sendable {
     var createdNs: Int64?
     var sha256: String?
     var bundleType: String?
+    var executable: Bool?
+    var linkTarget: String?
 
     func remoteItem(at location: RemotePath) -> RemoteItem {
         RemoteItem(
@@ -760,7 +773,9 @@ private struct EngineItem: Decodable, Sendable {
             ownModified: ownModifiedNs.flatMap(Self.date),
             created: createdNs.flatMap(Self.date),
             checksum: sha256,
-            bundleType: bundleType
+            bundleType: bundleType,
+            isExecutable: !isDirectory && executable == true,
+            linkTarget: isDirectory ? nil : linkTarget
         )
     }
 

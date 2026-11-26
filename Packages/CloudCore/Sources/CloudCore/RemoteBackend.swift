@@ -31,6 +31,20 @@ public struct RemoteItem: Hashable, Sendable, Codable {
     /// A flattened macOS package's type identifier, such as `com.apple.iwork.numbers.numbers`.
     public var bundleType: String?
 
+    /// Whether the file can be run, as the program inside an app has to be. SFTP keeps this as the
+    /// file's own permission, WebDAV in the file's details. Like the details, it's not part of the
+    /// version.
+    public var isExecutable: Bool {
+        get { executable ?? false }
+        set { executable = newValue ? true : nil }
+    }
+
+    /// Where a link points, for a `name.rclonelink` file that holds one (`LinkFile`).
+    public var linkTarget: String?
+
+    /// Absent in what older builds saved, which reads as not runnable.
+    private var executable: Bool?
+
     public init(
         path: RemotePath,
         kind: Kind,
@@ -40,7 +54,9 @@ public struct RemoteItem: Hashable, Sendable, Codable {
         ownModified: Date? = nil,
         created: Date? = nil,
         checksum: String? = nil,
-        bundleType: String? = nil
+        bundleType: String? = nil,
+        isExecutable: Bool = false,
+        linkTarget: String? = nil
     ) {
         self.path = path
         self.kind = kind
@@ -51,6 +67,8 @@ public struct RemoteItem: Hashable, Sendable, Codable {
         self.created = created
         self.checksum = checksum
         self.bundleType = bundleType
+        self.isExecutable = isExecutable
+        self.linkTarget = linkTarget
     }
 
     /// The date to show and sort by: the file's own when its details say, otherwise the server's.
@@ -90,11 +108,15 @@ public struct FileDetails: Sendable, Equatable {
     public var created: Date?
     /// A flattened package's type identifier, as macOS gives it.
     public var bundleType: String?
+    /// Whether this Mac's copy can be run. On SFTP a new file takes it, and a file being replaced
+    /// keeps the server's permissions whatever this says.
+    public var isExecutable: Bool
 
-    public init(modified: Date? = nil, created: Date? = nil, bundleType: String? = nil) {
+    public init(modified: Date? = nil, created: Date? = nil, bundleType: String? = nil, isExecutable: Bool = false) {
         self.modified = modified
         self.created = created
         self.bundleType = bundleType
+        self.isExecutable = isExecutable
     }
 }
 
@@ -188,6 +210,13 @@ public protocol RemoteBackend: Sendable {
 
     /// `download`, failing rather than keeping bytes that don't match the file's recorded checksum.
     func download(_ path: RemotePath, to destination: URL, checksum: String?) async throws
+
+    /// Records that a file can now be run, or no longer can, when that's all a person changed, and
+    /// gives the item as the server then has it. Only a server that keeps file details writes it,
+    /// and never to the file. A server with real permissions is never sent one alone, so the item
+    /// comes back as it was, and its answer stands. Throws `RemoteError.versionMismatch` if the
+    /// file isn't `baseVersion`.
+    func setExecutable(_ path: RemotePath, to isExecutable: Bool, baseVersion: String?) async throws -> RemoteItem
 }
 
 extension RemoteBackend {
@@ -207,6 +236,10 @@ extension RemoteBackend {
 
     public func download(_ path: RemotePath, to destination: URL, checksum: String?) async throws {
         try await download(path, to: destination)
+    }
+
+    public func setExecutable(_ path: RemotePath, to isExecutable: Bool, baseVersion: String?) async throws -> RemoteItem {
+        try await item(at: path)
     }
 }
 

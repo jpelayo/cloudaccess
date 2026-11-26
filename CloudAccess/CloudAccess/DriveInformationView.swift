@@ -174,14 +174,22 @@ struct DriveInformationView: View {
 
     // MARK: The lists
 
+    /// Each row's identity: a bundle by where it is, a file by its own.
+    private func key<Element>(_ row: BundleRow<Element>, _ id: (Element) -> String) -> String {
+        if case .bundle(let path, _) = row { return "bundle:" + path }
+        return row.members.first.map(id) ?? ""
+    }
+
     @ViewBuilder
     private var transfers: some View {
         if !report.transfers.isEmpty {
+            let rows = BundleRow.rows(report.transfers) { $0.bundle }
             VStack(alignment: .leading, spacing: Design.labelGap) {
                 SectionLabel("Moving now")
-                GrowingList(rows: report.transfers.count, rowHeight: 48) {
-                    ForEach(report.transfers) { transfer in
-                        TransferRow(transfer: transfer)
+                GrowingList(rows: rows.count, rowHeight: 48) {
+                    ForEach(rows.indices, id: \.self) { index in
+                        TransferRow(rows[index])
+                            .id(key(rows[index], \.id))
                     }
                 }
             }
@@ -191,20 +199,37 @@ struct DriveInformationView: View {
     @ViewBuilder
     private var failed: some View {
         if !report.failures.isEmpty {
+            let rows = BundleRow.rows(report.failures) { report.failedBundles[$0.id] }
             VStack(alignment: .leading, spacing: Design.labelGap) {
                 SectionLabel("Attention: \(report.failures.count)")
-                GrowingList(rows: report.failures.count, rowHeight: 76, maxHeight: 240) {
-                    ForEach(report.failures) { failure in
-                        FileRow(
-                            title: FlattenedPackage.shownName(failure.name),
-                            place: place(report.failedFolders[failure.id]),
-                            problem: FileProblem(stored: failure.message).localized
-                        ) {
-                            Task { await drives.reveal(failure) }
-                        }
+                GrowingList(rows: rows.count, rowHeight: 76, maxHeight: 240) {
+                    ForEach(rows.indices, id: \.self) { index in
+                        failedRow(rows[index])
+                            .id(key(rows[index], \.id))
                     }
                 }
             }
+        }
+    }
+
+    private func failedRow(_ row: BundleRow<SyncFailure>) -> FileRow {
+        let first = row.members[0]
+        let problem = FileProblem(stored: first.message).localized
+        guard let name = row.bundleName else {
+            return FileRow(
+                title: FlattenedPackage.shownName(first.name), place: place(report.failedFolders[first.id]),
+                problem: problem
+            ) {
+                Task { await drives.reveal(first) }
+            }
+        }
+        // The first file's reason stands for the bundle, and the count says how much of it is waiting.
+        let count = row.members.count
+        return FileRow(
+            title: name, place: place(row.bundleFolder.flatMap { RemotePath($0) }), problem: problem,
+            note: String(localized: "Files in it that didn't go: \(count)")
+        ) {
+            Task { await drives.reveal(first) }
         }
     }
 
@@ -212,14 +237,36 @@ struct DriveInformationView: View {
     private var waiting: some View {
         let files = waitingFiles
         if !files.isEmpty {
+            let rows = BundleRow.rows(files) { $0.bundle }
             VStack(alignment: .leading, spacing: Design.labelGap) {
                 SectionLabel("Waiting: \(files.count)")
-                GrowingList(rows: files.count) {
-                    ForEach(files) { file in
-                        row(for: file)
+                GrowingList(rows: rows.count) {
+                    ForEach(rows.indices, id: \.self) { index in
+                        waitingRow(rows[index])
+                            .id(key(rows[index], \.id))
                     }
                 }
             }
+        }
+    }
+
+    private func waitingRow(_ row: BundleRow<PendingFile>) -> FileRow {
+        guard let name = row.bundleName else { return self.row(for: row.members[0]) }
+        // A file in it that's failing says why, since that's what holds the bundle up.
+        let failing = row.members.first { file in
+            switch file.state {
+            case .failing, .refused, .held: true
+            case .waiting: false
+            }
+        }
+        let shown = failing.map { self.row(for: $0) }
+        let count = row.members.count
+        let first = failing ?? row.members[0]
+        return FileRow(
+            title: name, place: place(row.bundleFolder.flatMap { RemotePath($0) }), problem: shown?.problem,
+            note: String(localized: "Files waiting their turn: \(count)")
+        ) {
+            Task { await drives.reveal(first, in: connection) }
         }
     }
 
@@ -274,13 +321,31 @@ struct DriveInformationView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                GrowingList(rows: report.recent.count, maxHeight: 180) {
-                    ForEach(report.recent) { entry in
-                        FileRow(title: FlattenedPackage.shownName(entry.name), note: description(of: entry))
+                let rows = BundleRow.rows(report.recent, apart: { $0.kind.rawValue }) { $0.bundle }
+                GrowingList(rows: rows.count, maxHeight: 180) {
+                    ForEach(rows.indices, id: \.self) { index in
+                        finishedRow(rows[index])
+                            .id(key(rows[index]) { String($0.id) } + (rows[index].members.first?.kind.rawValue ?? ""))
                     }
                 }
             }
         }
+    }
+
+    private func finishedRow(_ row: BundleRow<SyncActivity>) -> FileRow {
+        let latest = row.members[0]
+        guard let name = row.bundleName else {
+            return FileRow(title: FlattenedPackage.shownName(latest.name), note: description(of: latest))
+        }
+        // The newest comes first, so it says when the bundle last moved.
+        let time = latest.date.formatted(date: .omitted, time: .standard)
+        let count = row.members.count
+        let note = switch latest.kind {
+        case .uploaded: String(localized: "Files uploaded: \(count), the last at \(time)")
+        case .downloaded: String(localized: "Files downloaded: \(count), the last at \(time)")
+        case .deleted: String(localized: "Files deleted: \(count), the last at \(time)")
+        }
+        return FileRow(title: name, place: place(row.bundleFolder.flatMap { RemotePath($0) }), note: note)
     }
 
     private func description(of entry: SyncActivity) -> String {
@@ -338,14 +403,31 @@ private struct GrowingList<Content: View>: View {
     }
 }
 
-/// One file on the move, with how far it's got.
+/// One file on the move, with how far it's got, or the files of one bundle together.
 private struct TransferRow: View {
-    let transfer: SyncTransfer
+    let title: String
+    let isUpload: Bool
+    let done: Int64
+    let total: Int64
+    let bytesPerSecond: Double?
+    /// How many of a bundle's files are moving, or nil for a file on its own.
+    let files: Int?
+
+    init(_ row: BundleRow<SyncTransfer>) {
+        let members = row.members
+        title = row.bundleName ?? FlattenedPackage.shownName(members[0].name)
+        isUpload = members[0].direction == .upload
+        done = members.reduce(0) { $0 + $1.done }
+        total = members.reduce(0) { $0 + $1.total }
+        let rates = members.compactMap(\.bytesPerSecond)
+        bytesPerSecond = rates.isEmpty ? nil : rates.reduce(0, +)
+        files = row.bundleName == nil ? nil : members.count
+    }
 
     /// An encrypted file is a little larger on the wire than on disk.
     private var share: Double {
-        guard transfer.total > 0 else { return 0 }
-        return min(Double(transfer.done) / Double(transfer.total), 1)
+        guard total > 0 else { return 0 }
+        return min(Double(done) / Double(total), 1)
     }
 
     /// A speed, with the unit in the language shown.
@@ -355,24 +437,28 @@ private struct TransferRow: View {
     }
 
     private var figures: String {
-        let done = transfer.done.formatted(.byteCount(style: .file))
-        let total = transfer.total.formatted(.byteCount(style: .file))
-        let isUpload = transfer.direction == .upload
-        guard let rate = transfer.bytesPerSecond else {
+        let sent = done.formatted(.byteCount(style: .file))
+        let whole = total.formatted(.byteCount(style: .file))
+        if let files {
             return isUpload
-                ? String(localized: "Uploading, \(done) of \(total)")
-                : String(localized: "Downloading, \(done) of \(total)")
+                ? String(localized: "Files uploading: \(files), \(sent) of \(whole)")
+                : String(localized: "Files downloading: \(files), \(sent) of \(whole)")
+        }
+        guard let rate = bytesPerSecond else {
+            return isUpload
+                ? String(localized: "Uploading, \(sent) of \(whole)")
+                : String(localized: "Downloading, \(sent) of \(whole)")
         }
         let speed = Self.perSecond(rate)
         return isUpload
-            ? String(localized: "Uploading, \(done) of \(total), at \(speed)")
-            : String(localized: "Downloading, \(done) of \(total), at \(speed)")
+            ? String(localized: "Uploading, \(sent) of \(whole), at \(speed)")
+            : String(localized: "Downloading, \(sent) of \(whole), at \(speed)")
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Text(FlattenedPackage.shownName(transfer.name))
+                Text(verbatim: title)
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.middle)

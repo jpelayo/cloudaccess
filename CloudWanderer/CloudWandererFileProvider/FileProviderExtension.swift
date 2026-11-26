@@ -161,7 +161,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             notes.keep(id: itemTemplate.itemIdentifier.rawValue, name: itemTemplate.filename, isNew: true)
         }
         // Never "leave out": that answer is taken as a delete.
-        let holdsData = url != nil || itemTemplate.contentType == .folder
+        let holdsData = url != nil
+            || CreatedShape.isFolder(type: itemTemplate.contentType, contents: url, name: itemTemplate.filename)
         let answer = Errors.map(
             RemoteError.readOnly, for: .create(isSafelyNew: false, holdsData: holdsData),
             identifier: itemTemplate.itemIdentifier)

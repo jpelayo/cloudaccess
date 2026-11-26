@@ -2,6 +2,7 @@
 
 import CloudCore
 import Foundation
+import UniformTypeIdentifiers
 
 /// What's really at a path macOS hands over, whatever its name or type says. Nothing goes to the
 /// server until this has looked, because a document can be a folder, and the name can't tell.
@@ -45,5 +46,18 @@ public enum LocalContents: Equatable, Sendable {
         let plain = error as NSError
         let underlying = plain.userInfo[NSUnderlyingErrorKey] as? NSError
         return (underlying ?? plain).localizedDescription
+    }
+}
+
+/// Whether what macOS is creating is a folder. Apple says a template can call one `.folder` or
+/// `.package`, and an app came as `.folder` with nothing attached, each of its files after it on
+/// their own. A package called by its type, with nothing attached, is the same kind of folder.
+/// Anything with contents attached goes as a file, or is refused as one if it's really a folder:
+/// making only the folder there would leave out what it holds.
+public enum CreatedShape {
+    public static func isFolder(type: UTType?, contents: URL?, name: String) -> Bool {
+        if type == .folder { return true }
+        guard contents == nil, !FlattenedPackage.isFlattened(name), let type else { return false }
+        return type.conforms(to: .directory)
     }
 }

@@ -492,13 +492,16 @@ struct StatusPanelView: View {
                     }
                     .buttonStyle(.pill)
                 }
-                BoundedList(rows: failures.count, rowHeight: RowHeight.double, visibleRows: 3) {
-                    ForEach(failures) { failure in
+                // An app's files are one row, named for the app, with the first file's reason.
+                let rows = BundleRow.rows(failures) { drives.failureBundles[$0.id] }
+                BoundedList(rows: rows.count, rowHeight: RowHeight.double, visibleRows: 3) {
+                    ForEach(rows.indices, id: \.self) { index in
+                        let failure = rows[index].members[0]
                         Button {
                             reveal(failure)
                         } label: {
                             VStack(alignment: .leading, spacing: 0) {
-                                Text(FlattenedPackage.shownName(failure.name))
+                                Text(verbatim: rows[index].bundleName ?? FlattenedPackage.shownName(failure.name))
                                     .font(.system(size: 12, weight: .semibold))
                                     .lineLimit(1)
                                     .truncationMode(.middle)

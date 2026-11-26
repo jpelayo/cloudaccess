@@ -625,8 +625,9 @@ func (d *drive) stageUploadHashed(ctx context.Context, source string, counter *a
 	staged := d.stagingName()
 	objectInfo := object.NewStaticObjectInfo(staged, info.ModTime(), size, true, nil, d.plain)
 	stored, err := d.plain.Put(ctx, body, objectInfo)
+	var kept rawEntry
 	if err == nil {
-		err = d.checkStored(ctx, staged, stored, size)
+		kept, err = d.checkStored(ctx, staged, stored, size)
 	}
 	if err != nil {
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -634,7 +635,10 @@ func (d *drive) stageUploadHashed(ctx context.Context, source string, counter *a
 		_ = d.server.remove(cleanup, staged, false)
 		return "", stageInfo{}, err
 	}
-	return staged, stageInfo{SHA256: hex.EncodeToString(hash.Sum(nil)), Size: sent.n, Modified: info.ModTime()}, nil
+	return staged, stageInfo{
+		SHA256: hex.EncodeToString(hash.Sum(nil)), Size: sent.n, Modified: info.ModTime(),
+		Mode: kept.Mode, HasMode: kept.HasMode,
+	}, nil
 }
 
 // countedBytes counts what passes through it.
@@ -648,23 +652,64 @@ func (c *countedBytes) Write(p []byte) (int, error) {
 // checkStored makes sure the server kept everything that was sent. A server or proxy can answer
 // success for an upload it cut short, and that file would then replace a good one. WebDAV's
 // answer is read back from the server, so it costs nothing. SFTP's is asked for, because it may
-// only repeat the size that was sent.
-func (d *drive) checkStored(ctx context.Context, staged string, stored interface{ Size() int64 }, sent int64) error {
+// only repeat the size that was sent. What it asked for comes back too, so SFTP's permissions for
+// the upload are known without another request.
+func (d *drive) checkStored(ctx context.Context, staged string, stored interface{ Size() int64 }, sent int64) (rawEntry, error) {
 	size := int64(-1)
 	if stored != nil {
 		size = stored.Size()
 	}
+	var entry rawEntry
 	if _, isSFTP := d.server.(*sftpServer); isSFTP || size < 0 {
-		entry, err := d.server.statRaw(ctx, staged)
+		var err error
+		entry, err = d.server.statRaw(ctx, staged)
 		if err != nil {
-			return err
+			return rawEntry{}, err
 		}
 		size = entry.Size
 	}
 	if size != sent {
-		return fmt.Errorf("%w: %d of %d bytes", errShortUpload, size, sent)
+		return rawEntry{}, fmt.Errorf("%w: %d of %d bytes", errShortUpload, size, sent)
 	}
-	return nil
+	return entry, nil
+}
+
+// uploadMode works out what permissions an upload takes on a server that keeps them. A file being
+// replaced keeps exactly what it had: a save sends new bytes, never new permissions, and on a disk
+// others use as it is, nothing else may change. A new file keeps what the server gave the upload,
+// and is made runnable wherever it's readable only when the Mac's copy can be run.
+func uploadMode(staged os.FileMode, replaced *rawEntry, executable bool) os.FileMode {
+	if replaced != nil && replaced.HasMode {
+		return replaced.Mode.Perm()
+	}
+	mode := staged.Perm()
+	if executable {
+		mode |= (mode & 0o444) >> 2
+	}
+	return mode
+}
+
+// settleMode gives an upload its permissions before it's put in place, so the file never appears
+// with any others. It changes only the upload, never a file in place. A server that refuses leaves
+// the upload as the server made it, which is what a save did before, and the save goes on.
+func (d *drive) settleMode(ctx context.Context, staged string, info stageInfo, replaced *rawEntry, executable bool) {
+	keeper, ok := d.server.(modeKeeper)
+	if !ok {
+		return
+	}
+	mode, known := info.Mode, info.HasMode
+	if !known {
+		entry, err := d.server.statRaw(ctx, staged)
+		if err != nil || !entry.HasMode {
+			return
+		}
+		mode = entry.Mode
+	}
+	wanted := uploadMode(mode, replaced, executable)
+	if wanted == mode.Perm() {
+		return
+	}
+	_ = keeper.setMode(ctx, staged, wanted)
 }
 
 // saveResult says how a save ended. With a conflict, the server's version kept the name
@@ -706,14 +751,20 @@ func conflictName(name, device string, when time.Time, attempt int) string {
 }
 
 func (d *drive) exists(ctx context.Context, p string) (remoteItem, bool, error) {
-	item, err := d.serverStat(ctx, p)
+	item, _, found, err := d.existsEntry(ctx, p)
+	return item, found, err
+}
+
+// existsEntry is exists, with the raw entry it came from.
+func (d *drive) existsEntry(ctx context.Context, p string) (remoteItem, rawEntry, bool, error) {
+	item, entry, err := d.serverStatEntry(ctx, p)
 	if err == nil {
-		return item, true, nil
+		return item, entry, true, nil
 	}
 	if classify(err).Kind == "notFound" {
-		return remoteItem{}, false, nil
+		return remoteItem{}, rawEntry{}, false, nil
 	}
-	return remoteItem{}, false, err
+	return remoteItem{}, rawEntry{}, false, err
 }
 
 func (d *drive) ensureParent(ctx context.Context, p string) error {
@@ -864,7 +915,7 @@ func (d *drive) commitStageWith(
 		var result saveResult
 		var peerVersion *remoteItem
 		err := d.withClaims(ctx, []string{raw}, func(stillHeld func() error) error {
-			current, found, err := d.exists(ctx, p)
+			current, currentEntry, found, err := d.existsEntry(ctx, p)
 			if err != nil {
 				return err
 			}
@@ -877,10 +928,13 @@ func (d *drive) commitStageWith(
 				if err := d.distinguish(ctx, staged, current); err != nil {
 					return err
 				}
+				d.settleMode(ctx, staged, info, &currentEntry, input.Executable)
 				d.keepReplaced(ctx, p, raw, current)
 			} else if err := d.ensureParent(ctx, p); err != nil {
 				// Not found with a base means a peer deleted it, and our edit is put back.
 				return err
+			} else {
+				d.settleMode(ctx, staged, info, nil, input.Executable)
 			}
 			if err := stillHeld(); err != nil {
 				return err
@@ -1014,6 +1068,8 @@ func (d *drive) placeConflictCopy(
 			if err := d.ensureParent(ctx, candidate); err != nil {
 				return err
 			}
+			// A conflict copy is a new file, so it can be run only if the Mac's copy can.
+			d.settleMode(ctx, staged, info, nil, input.Executable)
 			if err := stillHeld(); err != nil {
 				return err
 			}

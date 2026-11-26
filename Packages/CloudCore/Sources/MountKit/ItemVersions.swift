@@ -34,6 +34,9 @@ public enum ItemVersions {
         // the version it always had, and macOS hears dates that arrive after the bytes.
         if let ownModified = item.ownModified { state += "|m\(Int64(ownModified.timeIntervalSince1970 * 1e6))" }
         if let created = item.created { state += "|c\(Int64(created.timeIntervalSince1970 * 1e6))" }
+        // Only for a file that can be run, so every other item keeps the version it always had,
+        // and macOS hears when someone makes a file runnable or not on the server.
+        if item.kind == .file, item.isExecutable { state += "|x" }
         return hash("\(item.parentID ?? "")/\(item.name)\(state)")
     }
 

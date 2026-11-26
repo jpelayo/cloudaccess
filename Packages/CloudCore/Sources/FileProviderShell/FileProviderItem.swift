@@ -38,7 +38,18 @@ public final class FileProviderItem: NSObject, NSFileProviderItem {
 
     /// macOS aborts on an item with an empty name, and that includes the root.
     public var filename: String {
-        item.isRoot ? "root" : item.name
+        if item.isRoot { return "root" }
+        return Self.showsAsLink(item) ? LinkFile.shownName(item.name) : item.name
+    }
+
+    /// A link is one only on the Mac, where an app needs it. The iPhone runs nothing, and keeps
+    /// showing the small file that holds it, as it always has.
+    static func showsAsLink(_ item: SyncItem) -> Bool {
+        #if os(macOS)
+        item.isLink
+        #else
+        false
+        #endif
     }
 
     public var contentType: UTType {
@@ -46,6 +57,9 @@ public final class FileProviderItem: NSObject, NSFileProviderItem {
         case .directory:
             return .folder
         case .file:
+            if Self.showsAsLink(item) {
+                return .symbolicLink
+            }
             // `.pkgf` means nothing to the type system, and the extension before it can't say if
             // this was a package. Apple's sample, which sets the same flag, answers `.item`.
             if item.isFlattenedPackage {
@@ -59,7 +73,8 @@ public final class FileProviderItem: NSObject, NSFileProviderItem {
     public var capabilities: NSFileProviderItemCapabilities {
         let all = allCapabilities
         #if os(macOS)
-        return item.isFlattenedPackage ? all.subtracting(.allowsEvicting) : all
+        // A link has no bytes of its own to give back.
+        return item.isFlattenedPackage || item.isLink ? all.subtracting(.allowsEvicting) : all
         #else
         // The iPhone never sends anything, so a package there is only ever a copy of the server's,
         // and the space it takes can always be given back.
@@ -128,6 +143,30 @@ public final class FileProviderItem: NSObject, NSFileProviderItem {
     public var creationDate: Date? {
         item.created
     }
+
+    #if os(macOS)
+    /// Where a link points, which is all a link is.
+    public var symlinkTargetPath: String? {
+        Self.showsAsLink(item) ? item.linkTarget : nil
+    }
+
+    /// What macOS already gave every item before this was said, measured on a mounted drive: files
+    /// readable and writable by their owner, and folders openable too. The only thing added is
+    /// that a file can be run, so the program inside an app arrives able to start, and nothing
+    /// else on the drive changes. The iPhone runs nothing, so it keeps the system's own.
+    public var fileSystemFlags: NSFileProviderFileSystemFlags {
+        Self.fileSystemFlags(of: item)
+    }
+
+    public static func fileSystemFlags(of item: SyncItem) -> NSFileProviderFileSystemFlags {
+        switch item.kind {
+        case .directory:
+            return [.userReadable, .userWritable, .userExecutable]
+        case .file:
+            return item.isExecutable ? [.userReadable, .userWritable, .userExecutable] : [.userReadable, .userWritable]
+        }
+    }
+    #endif
 
     public var itemVersion: NSFileProviderItemVersion {
         NSFileProviderItemVersion(

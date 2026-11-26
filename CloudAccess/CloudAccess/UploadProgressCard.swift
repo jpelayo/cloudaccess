@@ -55,34 +55,73 @@ struct UploadProgressCard: View {
         let name: String
         let share: Double?
         let detail: String
+        /// How many files it stands for, which is more than one for a bundle.
+        var files = 1
     }
 
-    /// The files moving now, then the next ones waiting, up to the slots kept for them.
+    /// The files moving now, then the next ones waiting, up to the slots kept for them. The files of
+    /// one bundle, such as an app, are one row.
     private var rows: [Row] {
         let shownDrive = line.uploading.count > 1
         let slots = min(Self.slots, line.count)
-        var rows = moving.prefix(slots).map { entry in
-            let transfer = entry.transfer
-            let share = transfer.total > 0 ? min(1, Double(transfer.done) / Double(transfer.total)) : 0
-            let detail = Self.figures(transfer)
+        let movingGroups = BundleRow.rows(moving, apart: { "\($0.connection.id)" }) { $0.transfer.bundle }
+        var rows = movingGroups.prefix(slots).map { group in
+            let members = group.members
+            let connection = members[0].connection
+            let done = members.reduce(Int64(0)) { $0 + $1.transfer.done }
+            let total = members.reduce(Int64(0)) { $0 + $1.transfer.total }
+            let share = total > 0 ? min(1, Double(done) / Double(total)) : 0
+            let detail: String
+            let id: String
+            let name: String
+            if let bundle = group.bundleName {
+                let sent = done.formatted(.byteCount(style: .file))
+                let whole = total.formatted(.byteCount(style: .file))
+                detail = String(localized: "Files uploading: \(members.count), \(sent) of \(whole)")
+                id = "\(connection.id)/bundle:\(members[0].transfer.bundle ?? bundle)"
+                name = bundle
+            } else {
+                let transfer = members[0].transfer
+                detail = Self.figures(transfer)
+                id = "\(connection.id)/\(transfer.id)"
+                name = FlattenedPackage.shownName(transfer.name)
+            }
             return Row(
-                id: "\(entry.connection.id)/\(transfer.id)", name: FlattenedPackage.shownName(transfer.name),
-                share: share, detail: shownDrive ? "\(entry.connection.displayName) · \(detail)" : detail)
+                id: id, name: name, share: share,
+                detail: shownDrive ? "\(connection.displayName) · \(detail)" : detail, files: members.count)
         }
-        // A file macOS still lists as waiting may be the one already moving.
+        // A file macOS still lists as waiting may be the one already moving, and so may its bundle.
         let movingNames = Set(moving.map { FlattenedPackage.shownName($0.transfer.name) })
+        let movingBundles = Set(moving.compactMap { entry in entry.transfer.bundle.map { "\(entry.connection.id)/\($0)" } })
         let next = line.uploading.flatMap { connection in
             (drives.pending[connection.id] ?? [])
-                .filter { $0.state == .waiting && !movingNames.contains(FlattenedPackage.shownName($0.name)) }
+                .filter { file in
+                    file.state == .waiting && !movingNames.contains(FlattenedPackage.shownName(file.name))
+                        && !(file.bundle.map { movingBundles.contains("\(connection.id)/\($0)") } ?? false)
+                }
                 .map { (connection: connection, file: $0) }
         }
-        for entry in next.prefix(slots - rows.count) {
-            let file = entry.file
-            let detail = file.size.map { String(localized: "Waiting its turn, \($0.formatted(.byteCount(style: .file)))") }
-                ?? String(localized: "Waiting its turn")
+        let waitingGroups = BundleRow.rows(next, apart: { "\($0.connection.id)" }) { $0.file.bundle }
+        for group in waitingGroups.prefix(max(0, slots - rows.count)) {
+            let members = group.members
+            let connection = members[0].connection
+            let detail: String
+            let id: String
+            let name: String
+            if let bundle = group.bundleName {
+                detail = String(localized: "Files waiting their turn: \(members.count)")
+                id = "\(connection.id)/bundle:\(members[0].file.bundle ?? bundle)"
+                name = bundle
+            } else {
+                let file = members[0].file
+                detail = file.size.map { String(localized: "Waiting its turn, \($0.formatted(.byteCount(style: .file)))") }
+                    ?? String(localized: "Waiting its turn")
+                id = "\(connection.id)/\(file.id)"
+                name = FlattenedPackage.shownName(file.name)
+            }
             rows.append(Row(
-                id: "\(entry.connection.id)/\(file.id)", name: FlattenedPackage.shownName(file.name), share: nil,
-                detail: shownDrive ? "\(entry.connection.displayName) · \(detail)" : detail))
+                id: id, name: name, share: nil,
+                detail: shownDrive ? "\(connection.displayName) · \(detail)" : detail, files: members.count))
         }
         return rows
     }
@@ -112,7 +151,7 @@ struct UploadProgressCard: View {
                     ForEach(shown) { row in
                         fileRow(row)
                     }
-                    let more = line.count - shown.count
+                    let more = line.count - shown.reduce(0) { $0 + $1.files }
                     if more > 0 {
                         Text("And \(more) more waiting")
                             .font(.system(size: 11))

@@ -112,6 +112,11 @@ type remoteItem struct {
 	CreatedNS     int64  `json:"createdNs,omitempty"`
 	SHA256        string `json:"sha256,omitempty"`
 	BundleType    string `json:"bundleType,omitempty"`
+	// Executable says the file can be run. SFTP keeps it as the file's own permission, WebDAV in
+	// the file's details. A server that keeps neither never says so.
+	Executable bool `json:"executable,omitempty"`
+	// LinkTarget is where a link points, for a `name.rclonelink` file that holds one. See links.go.
+	LinkTarget string `json:"linkTarget,omitempty"`
 	// details are kept so a save that replaces the file can carry them forward.
 	details *knownDetails
 }
@@ -142,6 +147,8 @@ type drive struct {
 	// policySeen says this drive has read or saved a retention policy since it opened, so one
 	// that's missing now is uncertain, not the default.
 	policySeen atomic.Bool
+	// links remembers the targets of links already read.
+	links linkTargets
 }
 
 var (
@@ -810,7 +817,7 @@ func (d *drive) remove(ctx context.Context, p string) error {
 var changesTheDrive = map[string]bool{
 	"trashRestore": true, "trashPurge": true, "maintain": true, "setPolicy": true, "retireVault": true, "probe": true,
 	"upload": true, "save": true, "stage": true, "commit": true, "mkdir": true, "move": true,
-	"delete": true, "trash": true, "cleanControlFolder": true,
+	"delete": true, "trash": true, "cleanControlFolder": true, "setExecutable": true,
 }
 
 // callArgs are what a drive's method is given.
@@ -829,6 +836,8 @@ type callArgs struct {
 	ModifiedNS int64  `json:"modifiedNs"`
 	CreatedNS  int64  `json:"createdNs"`
 	BundleType string `json:"bundleType"`
+	// Executable says the saving device's copy can be run.
+	Executable bool `json:"executable"`
 	// SHA256 is what a download must match, from the file's details, or empty.
 	SHA256 string `json:"sha256"`
 }
@@ -837,7 +846,7 @@ type callArgs struct {
 // entry's ID, and Source and Destination are files on this device, except in a move.
 var takesAPath = map[string]bool{
 	"list": true, "stat": true, "download": true, "read": true, "upload": true, "save": true,
-	"checkName": true, "commit": true, "mkdir": true, "delete": true, "trash": true,
+	"checkName": true, "commit": true, "mkdir": true, "delete": true, "trash": true, "setExecutable": true,
 }
 
 // readsOnly lists the methods that only read, which may find an item another tool stored under a
@@ -1018,7 +1027,10 @@ func (d *drive) runMethod(ctx context.Context, method string, a callArgs, bytes 
 	case "commit":
 		return d.commitStageWith(ctx, a.Staged, a.Source, a.Path, a.BaseVersion, a.FailOnConflict, bytes, fileInput{
 			Modified: nanoTime(a.ModifiedNS), Created: nanoTime(a.CreatedNS), BundleType: a.BundleType,
+			Executable: a.Executable,
 		})
+	case "setExecutable":
+		return d.setExecutable(ctx, a.Path, a.BaseVersion, a.Executable)
 	case "discardStage":
 		d.discardStage(a.Staged)
 		return nil, nil

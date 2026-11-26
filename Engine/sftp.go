@@ -393,6 +393,8 @@ func sftpEntry(info os.FileInfo) rawEntry {
 		IsDirectory: info.IsDir(),
 		Size:        info.Size(),
 		Modified:    info.ModTime(),
+		Mode:        info.Mode(),
+		HasMode:     true,
 	}
 	if !entry.IsDirectory {
 		entry.ETag = fmt.Sprintf("%d-%d", info.Size(), info.ModTime().Unix())
@@ -429,6 +431,16 @@ func (s *sftpServer) statRaw(ctx context.Context, rawPath string) (rawEntry, err
 		entry.Name = path.Base(target)
 		return entry, nil
 	})
+}
+
+// setMode sets an upload's permissions before it's put in place. A file already in place is never
+// changed this way: on a disk others use as it is, only a person's own edit may change anything.
+func (s *sftpServer) setMode(ctx context.Context, rawPath string, mode os.FileMode) error {
+	target := s.full(rawPath)
+	_, err := sftpRequest(ctx, s, true, func(client *sftp.Client) (struct{}, error) {
+		return struct{}{}, client.Chmod(target, mode.Perm())
+	})
+	return err
 }
 
 func (s *sftpServer) stampNewer(ctx context.Context, rawPath string, than time.Time) error {

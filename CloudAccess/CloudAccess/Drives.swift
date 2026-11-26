@@ -54,6 +54,8 @@ nonisolated struct PendingFile: Identifiable, Equatable, Sendable {
     let folder: RemotePath?
     let size: Int64?
     let state: State
+    /// The bundle it belongs to, as a path on the drive, so an app shows as one row.
+    var bundle: String?
 }
 
 /// Everything the Information page shows. It's read again every second while the page is open,
@@ -63,6 +65,8 @@ nonisolated struct DriveReport: Equatable, Sendable {
     var failures: [SyncFailure] = []
     /// The folder each failed file is in, by the failure's ID.
     var failedFolders: [String: RemotePath] = [:]
+    /// The bundle each failed file belongs to, by the failure's ID, for those in one.
+    var failedBundles: [String: String] = [:]
     var pending: [PendingFile] = []
     var recent: [SyncActivity] = []
     var totals = SyncTotals()
@@ -247,6 +251,8 @@ final class Drives {
     private(set) var isShowingMounts = false
     /// Files that couldn't sync, shown in the panel until they succeed.
     private(set) var failures: [UUID: [SyncFailure]] = [:]
+    /// The bundle each failed file belongs to, by the failure's ID, so the panel shows an app as one row.
+    private(set) var failureBundles: [String: String] = [:]
     /// Places macOS named that couldn't be written down yet. It only names them once.
     private var unsavedPreserved: [DriveStore.PreservedFiles] = []
     /// Another page asked of a drive's window that's already open, which it picks up and clears.
@@ -1100,7 +1106,11 @@ final class Drives {
 
     private func updateFigures(for connection: Connection, state: SyncStore) {
         cachedBytes[connection.id] = try? state.localCopiesSize()
-        failures[connection.id] = (try? state.failures()) ?? []
+        let failed = (try? state.failures()) ?? []
+        failures[connection.id] = failed
+        for failure in failed {
+            failureBundles[failure.id] = state.bundlePath(of: failure)
+        }
     }
 
     /// macOS updates these objects as it goes, so they're kept rather than asked for each time.
@@ -1216,7 +1226,7 @@ final class Drives {
             }
             return PendingFile(
                 id: key, name: name, folder: try? state.path(of: item.parentID), size: item.size,
-                state: fileState)
+                state: fileState, bundle: state.bundlePath(of: isOnServer ? item.id : item.parentID))
         }
         // macOS's list can be empty while its files are failing, so what's on record counts too.
         let listedIDs = Set(files.map(\.id))
@@ -1224,7 +1234,7 @@ final class Drives {
             let location = state.path(of: attempt)
             files.append(PendingFile(
                 id: attempt.id, name: attempt.name, folder: location?.parent, size: nil,
-                state: attempt.isHeld ? .held : .failing(attempt)))
+                state: attempt.isHeld ? .held : .failing(attempt), bundle: state.bundlePath(of: attempt)))
         }
         let active = files.filter { $0.state == .waiting }
         let failing = files.count { file in
@@ -1294,13 +1304,16 @@ final class Drives {
     @concurrent nonisolated private static func read(_ state: SyncStore) async -> DriveReport {
         let failed = (try? state.failures()) ?? []
         var folders: [String: RemotePath] = [:]
+        var bundles: [String: String] = [:]
         for failure in failed {
             folders[failure.id] = state.path(of: failure)?.parent
+            bundles[failure.id] = state.bundlePath(of: failure)
         }
         return DriveReport(
             transfers: (try? state.liveTransfers()) ?? [],
             failures: failed,
             failedFolders: folders,
+            failedBundles: bundles,
             recent: (try? state.recentActivity()) ?? [],
             totals: (try? state.totals()) ?? SyncTotals(),
             isBeingChecked: (try? state.isRecovering()) ?? false)

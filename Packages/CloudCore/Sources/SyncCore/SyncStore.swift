@@ -22,6 +22,10 @@ public struct SyncItem: Equatable, Sendable {
     public var ownModified: Date?
     public var created: Date?
     public var checksum: String?
+    /// Whether the file can be run, from the server's permissions or the file's details.
+    public var isExecutable = false
+    /// Where a link points, for a `name.rclonelink` file the engine read as one (`LinkFile`).
+    public var linkTarget: String?
 
     public static let rootID = "root"
 
@@ -31,6 +35,11 @@ public struct SyncItem: Equatable, Sendable {
     /// been proved on a mounted drive, because a document that can't come back is lost to its owner.
     public var isFlattenedPackage: Bool {
         kind == .file && FlattenedPackage.isFlattened(name)
+    }
+
+    /// A symbolic link, kept on the server as `name.rclonelink`. macOS shows it as `name`.
+    public var isLink: Bool {
+        kind == .file && linkTarget != nil && LinkFile.isLinkName(name)
     }
 
     public init(
@@ -46,11 +55,15 @@ public struct SyncItem: Equatable, Sendable {
         isPinned: Bool = false,
         ownModified: Date? = nil,
         created: Date? = nil,
-        checksum: String? = nil
+        checksum: String? = nil,
+        isExecutable: Bool = false,
+        linkTarget: String? = nil
     ) {
         self.ownModified = ownModified
         self.created = created
         self.checksum = checksum
+        self.isExecutable = isExecutable
+        self.linkTarget = linkTarget
         self.id = id
         self.parentID = parentID
         self.name = name
@@ -199,6 +212,8 @@ public struct SyncActivity: Equatable, Sendable, Identifiable {
     public var name: String
     public var size: Int64?
     public var date: Date
+    /// The bundle this file belongs to, as a path on the drive, so an app shows as one thing.
+    public var bundle: String?
 }
 
 /// How much has been done. These keep counting after the list of what's recent moves on.
@@ -229,6 +244,8 @@ public struct SyncTransfer: Equatable, Sendable, Identifiable {
     public var total: Int64
     public var started: Date
     public var updated: Date
+    /// The bundle this file belongs to, as a path on the drive, so an app shows as one thing.
+    public var bundle: String?
 
     /// Averaged over the whole transfer, because a figure that jumps every second says less.
     public var bytesPerSecond: Double? {
@@ -252,6 +269,7 @@ public final class TransferReporter: @unchecked Sendable {
     private let name: String
     private let direction: SyncTransfer.Direction
     private let total: Int64
+    private let bundle: String?
     private let clock: @Sendable () -> Date
     /// Held through each write, so a finish can't land between a report and its write and leave
     /// the record behind.
@@ -262,13 +280,14 @@ public final class TransferReporter: @unchecked Sendable {
     private var isFinished = false
 
     public init(
-        store: SyncStore, name: String, direction: SyncTransfer.Direction, total: Int64,
+        store: SyncStore, name: String, direction: SyncTransfer.Direction, total: Int64, bundle: String? = nil,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.store = store
         self.name = name
         self.direction = direction
         self.total = total
+        self.bundle = bundle
         self.clock = clock
     }
 
@@ -285,7 +304,7 @@ public final class TransferReporter: @unchecked Sendable {
             lastWrite = now
             try? store.recordTransfer(
                 id: id, name: name, direction: direction, done: highest, total: total,
-                started: firstReport, now: now)
+                started: firstReport, now: now, bundle: bundle)
         }
     }
 
@@ -335,7 +354,7 @@ public final class SyncStore: Sendable {
     private static let operationLifetime: TimeInterval = 86_400
 
     /// The schema this version of the app writes. Upgrades only ever go forward.
-    private static let schemaVersion: Int64 = 3
+    private static let schemaVersion: Int64 = 4
 
     public init(url: URL) throws {
         self.url = url
@@ -522,6 +541,14 @@ public final class SyncStore: Sendable {
         ("own_modified", "REAL"),
         ("created", "REAL"),
         ("checksum", "TEXT"),
+        ("executable", "INTEGER NOT NULL DEFAULT 0"),
+        ("link_target", "TEXT"),
+    ]
+
+    /// Columns added to the other tables since they were first made, checked for the same way.
+    private static let addedOtherColumns = [
+        ("activity", "bundle", "TEXT"),
+        ("transfers", "bundle", "TEXT"),
     ]
 
     private func migrate(from version: Int64) throws {
@@ -529,6 +556,12 @@ public final class SyncStore: Sendable {
             let columns = Set(try database.execute("PRAGMA table_info(items)").compactMap { $0.text("name") })
             for (name, definition) in Self.addedItemColumns where !columns.contains(name) {
                 try database.execute("ALTER TABLE items ADD COLUMN \(name) \(definition)")
+            }
+            for (table, name, definition) in Self.addedOtherColumns {
+                let present = Set(try database.execute("PRAGMA table_info(\(table))").compactMap { $0.text("name") })
+                if !present.contains(name) {
+                    try database.execute("ALTER TABLE \(table) ADD COLUMN \(name) \(definition)")
+                }
             }
             try database.execute("PRAGMA user_version = \(Self.schemaVersion)")
         }
@@ -558,6 +591,8 @@ public final class SyncStore: Sendable {
                     own_modified REAL,
                     created REAL,
                     checksum TEXT,
+                    executable INTEGER NOT NULL DEFAULT 0,
+                    link_target TEXT,
                     UNIQUE(parent, name))
                 """)
             try database.execute("""
@@ -611,7 +646,8 @@ public final class SyncStore: Sendable {
                     kind TEXT NOT NULL,
                     name TEXT NOT NULL,
                     size INTEGER,
-                    at REAL NOT NULL)
+                    at REAL NOT NULL,
+                    bundle TEXT)
                 """)
             try database.execute("""
                 CREATE TABLE IF NOT EXISTS transfers(
@@ -621,7 +657,8 @@ public final class SyncStore: Sendable {
                     done INTEGER NOT NULL,
                     total INTEGER NOT NULL,
                     started REAL NOT NULL,
-                    updated REAL NOT NULL)
+                    updated REAL NOT NULL,
+                    bundle TEXT)
                 """)
             // What a person set on an item on this device. Created on open, like every table here,
             // so an older database simply gains it.
@@ -661,7 +698,9 @@ public final class SyncStore: Sendable {
             isPinned: row.integer("pinned") == 1,
             ownModified: row.real("own_modified").map(Date.init(timeIntervalSince1970:)),
             created: row.real("created").map(Date.init(timeIntervalSince1970:)),
-            checksum: row.text("checksum"))
+            checksum: row.text("checksum"),
+            isExecutable: row.integer("executable") == 1,
+            linkTarget: row.text("link_target"))
     }
 
     // MARK: Reading
@@ -845,8 +884,15 @@ public final class SyncStore: Sendable {
                 // A server listing the same name twice mustn't fail the whole folder.
                 guard seen.insert(Array(name.utf8)).inserted else { continue }
                 if let known = existing.removeValue(forKey: Array(name.utf8)) {
-                    if known.kind != entry.kind {
-                        // macOS can't change an item's type, so this is a delete and a create.
+                    // The same bytes are the same link. A target that couldn't be read this time is
+                    // a failed read, never a link that turned into a file.
+                    var entry = entry
+                    if entry.linkTarget == nil, known.linkTarget != nil, known.version == version {
+                        entry.linkTarget = known.linkTarget
+                    }
+                    if known.kind != entry.kind || (known.linkTarget == nil) != (entry.linkTarget == nil) {
+                        // macOS can't change an item's type, a link included, so this is a delete and a
+                        // create.
                         try removeTree(id: known.id, now: now, logging: true)
                         let id = UUID().uuidString
                         try insert(id: id, parentID: parentID, entry: entry, name: name)
@@ -863,12 +909,13 @@ public final class SyncStore: Sendable {
                     try database.execute(
                         """
                         UPDATE items SET size = ?, modified = ?, version = ?, versionID = ?,
-                            own_modified = ?, created = ?, checksum = ?,
+                            own_modified = ?, created = ?, checksum = ?, executable = ?, link_target = ?,
                             missing_passes = 0, missing_since = NULL WHERE id = ?
                         """,
                         [optional(entry.size), optional(entry.modified),
                          .text(version), optionalText(entry.versionID),
                          optional(entry.ownModified), optional(entry.created), optionalText(entry.checksum),
+                         .integer(entry.isExecutable ? 1 : 0), optionalText(entry.linkTarget),
                          .text(known.id)])
                     if changed {
                         try logChange(known.id, deleted: false, now: now)
@@ -895,12 +942,15 @@ public final class SyncStore: Sendable {
     private func insert(id: String, parentID: String, entry: RemoteItem, name: String) throws {
         try database.execute(
             """
-            INSERT INTO items(id, parent, name, kind, size, modified, version, versionID, own_modified, created, checksum)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO items(
+                id, parent, name, kind, size, modified, version, versionID, own_modified, created, checksum, executable,
+                link_target)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [.text(id), .text(parentID), .text(name), .integer(entry.kind == .directory ? 1 : 0),
              optional(entry.size), optional(entry.modified), .text(entry.versionToken), optionalText(entry.versionID),
-             optional(entry.ownModified), optional(entry.created), optionalText(entry.checksum)])
+             optional(entry.ownModified), optional(entry.created), optionalText(entry.checksum),
+             .integer(entry.isExecutable ? 1 : 0), optionalText(entry.linkTarget)])
     }
 
     /// Whether a listing's details are what's already stored. Dates are compared as stored, to the
@@ -912,6 +962,8 @@ public final class SyncStore: Sendable {
         return stored(known.ownModified) == stored(entry.ownModified)
             && stored(known.created) == stored(entry.created)
             && known.checksum == entry.checksum
+            && known.isExecutable == entry.isExecutable
+            && known.linkTarget == entry.linkTarget
     }
 
     private func optional(_ value: Int64?) -> Database.Value {
@@ -1104,6 +1156,18 @@ public final class SyncStore: Sendable {
         }
     }
 
+    /// Marks a file as the link this Mac just saved, whose target it knows because it sent it. macOS
+    /// made a link, so the item it's given back has to be one, even if the server's answer couldn't
+    /// be read as one this time.
+    @discardableResult
+    public func recordLinkTarget(id: String, target: String) throws -> SyncItem {
+        try database.transaction {
+            try database.execute("UPDATE items SET link_target = ? WHERE id = ?", [.text(target), .text(id)])
+            guard let saved = try item(id: id) else { throw missing(id) }
+            return saved
+        }
+    }
+
     @discardableResult
     public func recordModified(id: String, entry: RemoteItem) throws -> SyncItem {
         try database.transaction {
@@ -1120,11 +1184,12 @@ public final class SyncStore: Sendable {
         try database.execute(
             """
             UPDATE items SET size = ?, modified = ?, version = ?, versionID = ?,
-                own_modified = ?, created = ?, checksum = ?,
+                own_modified = ?, created = ?, checksum = ?, executable = ?, link_target = ?,
                 missing_passes = 0, missing_since = NULL WHERE id = ?
             """,
             [optional(entry.size), optional(entry.modified), .text(entry.versionToken), optionalText(entry.versionID),
-             optional(entry.ownModified), optional(entry.created), optionalText(entry.checksum), .text(id)])
+             optional(entry.ownModified), optional(entry.created), optionalText(entry.checksum),
+             .integer(entry.isExecutable ? 1 : 0), optionalText(entry.linkTarget), .text(id)])
     }
 
     /// Renames or moves an item. Its identity, and the identity of anything inside it, is kept.
@@ -1590,13 +1655,13 @@ public final class SyncStore: Sendable {
 
     /// Notes something finished. The list is capped, and the totals go on counting.
     public func noteFinished(
-        _ kind: SyncActivity.Kind, name: String, size: Int64?, now: Date = Date()
+        _ kind: SyncActivity.Kind, name: String, size: Int64?, now: Date = Date(), bundle: String? = nil
     ) throws {
         try database.transaction {
             try database.execute(
-                "INSERT INTO activity(kind, name, size, at) VALUES (?, ?, ?, ?)",
+                "INSERT INTO activity(kind, name, size, at, bundle) VALUES (?, ?, ?, ?, ?)",
                 [.text(kind.rawValue), .text(name), size.map(Database.Value.integer) ?? .null,
-                 .real(now.timeIntervalSince1970)])
+                 .real(now.timeIntervalSince1970), optionalText(bundle)])
             try database.execute(
                 "DELETE FROM activity WHERE sequence <= (SELECT MAX(sequence) FROM activity) - ?",
                 [.integer(Int64(Self.activityLimit))])
@@ -1621,7 +1686,7 @@ public final class SyncStore: Sendable {
             else { return nil }
             return SyncActivity(
                 id: id, kind: kind, name: name, size: row.integer("size"),
-                date: Date(timeIntervalSince1970: date))
+                date: Date(timeIntervalSince1970: date), bundle: row.text("bundle"))
         }
     }
 
@@ -1653,7 +1718,7 @@ public final class SyncStore: Sendable {
     /// transfer can wait between engine calls for longer than a dead process's record is kept.
     public func recordTransfer(
         id: String, name: String, direction: SyncTransfer.Direction, done: Int64, total: Int64,
-        started: Date, now: Date = Date()
+        started: Date, now: Date = Date(), bundle: String? = nil
     ) throws {
         try database.transaction {
             // Only a process that died leaves one of these behind.
@@ -1662,12 +1727,12 @@ public final class SyncStore: Sendable {
                 [.real(now.timeIntervalSince1970 - Self.transferSilence)])
             try database.execute(
                 """
-                INSERT INTO transfers(id, name, direction, done, total, started, updated)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO transfers(id, name, direction, done, total, started, updated, bundle)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET done = excluded.done, updated = excluded.updated
                 """,
                 [.text(id), .text(name), .text(direction.rawValue), .integer(done), .integer(total),
-                 .real(started.timeIntervalSince1970), .real(now.timeIntervalSince1970)])
+                 .real(started.timeIntervalSince1970), .real(now.timeIntervalSince1970), optionalText(bundle)])
         }
     }
 
@@ -1688,7 +1753,8 @@ public final class SyncStore: Sendable {
             else { return nil }
             return SyncTransfer(
                 id: id, name: name, direction: direction, done: done, total: total,
-                started: Date(timeIntervalSince1970: started), updated: Date(timeIntervalSince1970: updated))
+                started: Date(timeIntervalSince1970: started), updated: Date(timeIntervalSince1970: updated),
+                bundle: row.text("bundle"))
         }
     }
 
@@ -1704,6 +1770,61 @@ public final class SyncStore: Sendable {
     public func path(of failure: SyncFailure) -> RemotePath? {
         guard failure.isUnsentFile else { return try? path(of: failure.id) }
         return (try? path(of: failure.unsentParentID))?.appending(failure.name)
+    }
+
+    // MARK: Bundles
+
+    /// The outermost bundle an item is in, or the item itself when it's one, so an app shows as one
+    /// thing and leaves this Mac's disk whole. Only what this database already knows is read, and
+    /// only folders with an extension are looked into, so nothing is asked of the server.
+    public func enclosingBundle(of id: String) -> SyncItem? {
+        var found: SyncItem?
+        var current = try? item(id: id)
+        var depth = 0
+        while let item = current, !item.isRoot, depth < Self.maximumDepth {
+            if item.kind == .directory, isBundle(item) {
+                found = item
+            }
+            current = item.parentID.flatMap { try? self.item(id: $0) }
+            depth += 1
+        }
+        return found
+    }
+
+    /// The bundle a failed file is in, including one that never reached the server.
+    public func enclosingBundle(of failure: SyncFailure) -> SyncItem? {
+        enclosingBundle(of: failure.isUnsentFile ? failure.unsentParentID : failure.id)
+    }
+
+    /// Where a bundle is on the drive, as it's recorded beside a transfer or a finished file.
+    public func bundlePath(of id: String) -> String? {
+        enclosingBundle(of: id).flatMap { try? path(of: $0.id).description }
+    }
+
+    public func bundlePath(of failure: SyncFailure) -> String? {
+        enclosingBundle(of: failure).flatMap { try? path(of: $0.id).description }
+    }
+
+    public func bundlePath(of attempt: SyncAttempt) -> String? {
+        bundlePath(of: SyncFailure(id: attempt.id, name: attempt.name, message: attempt.message, date: attempt.lastFailed))
+    }
+
+    private func isBundle(_ folder: SyncItem) -> Bool {
+        BundleShape.isBundle(named: folder.name) { relative in
+            descendant(of: folder.id, at: relative) != nil
+        } names: { relative in
+            guard let inside = descendant(of: folder.id, at: relative), inside.kind == .directory else { return nil }
+            return Set(((try? children(of: inside.id)) ?? []).map(\.name))
+        }
+    }
+
+    private func descendant(of id: String, at relative: [String]) -> SyncItem? {
+        var current = try? item(id: id)
+        for name in relative {
+            guard let folder = current, folder.kind == .directory else { return nil }
+            current = try? child(of: folder.id, named: name)
+        }
+        return current
     }
 
     public func failures() throws -> [SyncFailure] {
@@ -1724,7 +1845,8 @@ public final class SyncStore: Sendable {
     /// the size limit. Idle means no download, no local change and no use that macOS has
     /// reported. Films and music (`MediaFiles`) have their own idle time, and over the size limit
     /// they go only after every other file, because someone downloads a film to watch it later.
-    /// Nil means that rule is off. Pinned folders and flattened packages are never touched.
+    /// Nil means that rule is off. Pinned folders and flattened packages are never touched, and a
+    /// bundle such as an app goes whole or not at all.
     public func copiesToRemove(
         idleFor: TimeInterval?, mediaIdleFor: TimeInterval?, sizeLimit: Int64?, now: Date = Date()
     ) throws -> [String] {
@@ -1737,27 +1859,56 @@ public final class SyncStore: Sendable {
             return overflowed ? .max : added
         }
 
+        // A bundle goes as one: an app with some of its files gone from this Mac won't open
+        // offline. So it's used when any of it was, and its size is all of it together.
         struct Copy {
-            let id: String
-            let lastUsed: Double
-            let size: Int64
-            let isMedia: Bool
+            var id: String
+            var members: [String]
+            var lastUsed: Double
+            var size: Int64
+            var isMedia: Bool
         }
         var copies: [Copy] = []
+        var bundles: [String: Int] = [:]
+        var bundleOfFolder: [String: String?] = [:]
         for row in rows {
             guard let id = row.text("id"), let lastUsed = row.real("last_used") else { continue }
             if try isUnderPinnedFolder(id) { continue }
             let item = try item(id: id)
-            if item?.isFlattenedPackage == true { continue }
+            // A link has no bytes of its own to give back.
+            if item?.isFlattenedPackage == true || item?.isLink == true { continue }
+            let bundle: String?
+            if let parent = item?.parentID {
+                if let known = bundleOfFolder[parent] {
+                    bundle = known
+                } else {
+                    bundle = enclosingBundle(of: parent)?.id
+                    bundleOfFolder[parent] = bundle
+                }
+            } else {
+                bundle = nil
+            }
+            if let bundle, let index = bundles[bundle] {
+                copies[index].members.append(id)
+                copies[index].lastUsed = max(copies[index].lastUsed, lastUsed)
+                let (added, overflowed) = copies[index].size.addingReportingOverflow(sizeOf(row))
+                copies[index].size = overflowed ? .max : added
+                continue
+            }
+            if let bundle {
+                bundles[bundle] = copies.count
+            }
             copies.append(Copy(
-                id: id, lastUsed: lastUsed, size: sizeOf(row),
-                isMedia: item.map { MediaFiles.isMedia($0.name) } ?? false))
+                id: bundle ?? id, members: [id], lastUsed: lastUsed, size: sizeOf(row),
+                isMedia: bundle == nil && (item.map { MediaFiles.isMedia($0.name) } ?? false)))
         }
+        // Oldest first, as the rows were, now that a bundle's use is its latest.
+        copies.sort { ($0.lastUsed, $0.id) < ($1.lastUsed, $1.id) }
 
         var chosen: [String] = []
         var taken = Set<String>()
         func take(_ copy: Copy) {
-            chosen.append(copy.id)
+            chosen.append(contentsOf: copy.members)
             taken.insert(copy.id)
             total -= min(total, copy.size)
         }

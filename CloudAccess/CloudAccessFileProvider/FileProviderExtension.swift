@@ -91,7 +91,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let url = try destination.get()
                 let report = TransferReporter(
                     store: drive.store, name: known?.name ?? itemIdentifier.rawValue, direction: .download,
-                    total: progress.totalUnitCount)
+                    total: progress.totalUnitCount, bundle: drive.store.bundlePath(of: id))
                 defer { report.finish() }
                 Trace.arrival("fetch", name: known?.name ?? "", type: nil, options: 0, contents: nil)
                 let saved = try await TransferContext.$isUserRequest.withValue(isUserRequest) {
@@ -123,25 +123,40 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         Trace.log("create \(name) fields \(fields.rawValue) options \(options.rawValue)")
         Trace.arrival(
             "create", name: name, type: itemTemplate.contentType, options: options.rawValue, contents: url)
-        // Symlinks have no place in the item model, so they stay local like housekeeping files.
+        // A link goes to the server as the small file rclone keeps one in, because every framework
+        // in an app has some. One whose target can't be kept that way stays on this Mac, as links
+        // always did, like housekeeping files.
         let isSymlink = itemTemplate.contentType == .symbolicLink
-        let staysLocal = isSymlink || Mutations.isHousekeeping(name)
+        let linkTarget = isSymlink ? itemTemplate.symlinkTargetPath ?? nil : nil
+        let linkFile = linkTarget.flatMap(LinkFile.contents(of:)).flatMap { try? writtenTemporary($0) }
+        let staysLocal = (isSymlink && linkFile == nil) || Mutations.isHousekeeping(name)
         let hasOptions = !options.isEmpty
         let connector = connector
         let driveName = domain.displayName
         let handler = Unchecked(completionHandler)
         let parentID = Identifiers.syncID(itemTemplate.parentItemIdentifier)
-        let isFolder = itemTemplate.contentType == .folder
+        let isFolder = CreatedShape.isFolder(type: itemTemplate.contentType, contents: url, name: name)
         let templateIdentifier = itemTemplate.itemIdentifier
         let templateID = Identifiers.syncID(templateIdentifier)
         let mayAlreadyExist = options.contains(.mayAlreadyExist)
         let details = Self.details(of: itemTemplate, name: name)
         let progress = Self.uploadProgress(for: url)
         let task = tasks.run {
+            defer { linkFile.map { try? FileManager.default.removeItem(at: $0) } }
             do {
                 // Before connecting, so macOS's retries of a held file never reach the server.
                 let id = SyncFailure.unsentID(name: name, parentID: parentID)
                 let local = try await connector.local()
+                if let linkTarget, let linkFile {
+                    let serverID = SyncFailure.unsentID(name: LinkFile.serverName(name), parentID: parentID)
+                    try local.store.checkNotHeld(id: serverID)
+                    let drive = try await connector.open(forFile: serverID, named: name, local: local)
+                    let saved = try await drive.mutations.createLink(
+                        name: name, target: linkTarget, parentID: parentID, contents: linkFile,
+                        mayAlreadyExist: mayAlreadyExist)
+                    handler.value(drive.present(saved), [], false, nil)
+                    return
+                }
                 if staysLocal {
                     let isNew = Mutations.isSafelyNew(
                         id: templateID, name: name, parentID: parentID, hasOptions: hasOptions, store: local.store)
@@ -165,7 +180,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let drive = try await connector.open(forFile: id, named: name, local: local)
                 let report = url.map { _ in
                     TransferReporter(
-                        store: drive.store, name: name, direction: .upload, total: progress.totalUnitCount)
+                        store: drive.store, name: name, direction: .upload, total: progress.totalUnitCount,
+                        bundle: drive.store.bundlePath(of: parentID))
                 }
                 defer { report?.finish() }
                 let saved = try await TransferContext.$progress.withValue({
@@ -185,7 +201,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     Mutations.isSafelyNew(
                         id: templateID, name: name, parentID: parentID, hasOptions: hasOptions, store: $0)
                 } ?? false
-                let request = MacAnswer.Request.create(isSafelyNew: isNew, holdsData: url != nil || isFolder)
+                let request = MacAnswer.Request.create(
+                    isSafelyNew: isNew, holdsData: url != nil || isFolder || linkFile != nil)
                 let answer = Errors.map(error, for: request, identifier: templateIdentifier)
                 handler.value(nil, [], false, answer ?? NSFileProviderError(.cannotSynchronize))
             }
@@ -211,7 +228,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let moved = changedFields.contains(.filename) || changedFields.contains(.parentItemIdentifier)
         let shownAt = (parentID: Identifiers.syncID(item.parentItemIdentifier), name: filename)
         let location = moved ? shownAt : nil
-        let contents = changedFields.contains(.contents) ? newContents : nil
+        // A link's new target is its new content, saved as the file that holds it.
+        let newTarget = item.contentType == .symbolicLink && changedFields.contains(.contents)
+            ? item.symlinkTargetPath ?? nil : nil
+        let linkFile = newTarget.flatMap(LinkFile.contents(of:)).flatMap { try? writtenTemporary($0) }
+        let contents = linkFile ?? (changedFields.contains(.contents) ? newContents : nil)
         let base = Identifiers.baseVersion(of: version)
         let failOnConflict = options.contains(.failOnConflict)
         let signal = Unchecked(signalChanges)
@@ -220,16 +241,27 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         Trace.arrival("modify", name: filename, type: item.contentType, options: options.rawValue, contents: contents)
         let used = changedFields.contains(.lastUsedDate) ? item.lastUsedDate ?? nil : nil
         let details = Self.details(of: item, name: filename)
+        // A permission is only ever looked at when macOS says it changed.
+        let askedExecutable = changedFields.contains(.fileSystemFlags) ? details.isExecutable : nil
         let task = tasks.run {
+            defer { linkFile.map { try? FileManager.default.removeItem(at: $0) } }
             do {
                 if location == nil, contents == nil {
-                    // Nothing here needs the server, so it mustn't wait for one.
-                    let drive = try await connector.local()
+                    let local = try await connector.local()
                     if let used {
-                        try? drive.store.noteUsed(id: id, at: used)
+                        try? local.store.noteUsed(id: id, at: used)
                     }
-                    let outcome = try Mutations.localChange(id: id, baseVersion: base, store: drive.store)
-                    handler.value(drive.present(outcome.item), [], outcome.shouldFetchContent, nil)
+                    if let askedExecutable,
+                       Mutations.permissionChangeNeedsServer(id: id, isExecutable: askedExecutable, store: local.store) {
+                        let drive = try await connector.open(forFile: id, named: filename, local: local)
+                        let outcome = try await drive.mutations.setExecutable(
+                            id: id, to: askedExecutable, baseVersion: base)
+                        handler.value(drive.present(outcome.item), [], outcome.shouldFetchContent, nil)
+                        return
+                    }
+                    // Nothing here needs the server, so it mustn't wait for one.
+                    let outcome = try Mutations.localChange(id: id, baseVersion: base, store: local.store)
+                    handler.value(local.present(outcome.item), [], outcome.shouldFetchContent, nil)
                     return
                 }
                 let local = try await connector.local()
@@ -238,16 +270,22 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let report = contents.map { _ in
                     TransferReporter(
                         store: drive.store, name: filename, direction: .upload,
-                        total: progress.totalUnitCount)
+                        total: progress.totalUnitCount, bundle: drive.store.bundlePath(of: id))
                 }
                 defer { report?.finish() }
                 let outcome = try await TransferContext.$progress.withValue({
                     progress.completedUnitCount = $0
                     report?.update($0)
                 }) {
-                    try await drive.mutations.modify(
-                        id: id, baseVersion: base, newLocation: location, contents: contents,
-                        failOnConflict: failOnConflict, shownAt: shownAt, details: details)
+                    if let newTarget, let linkFile {
+                        try await drive.mutations.changeLink(
+                            id: id, target: newTarget, baseVersion: base, newLocation: location, contents: linkFile,
+                            failOnConflict: failOnConflict, shownAt: shownAt)
+                    } else {
+                        try await drive.mutations.modify(
+                            id: id, baseVersion: base, newLocation: location, contents: contents,
+                            failOnConflict: failOnConflict, shownAt: shownAt, details: details)
+                    }
                 }
                 handler.value(drive.present(outcome.item), [], outcome.shouldFetchContent, nil)
                 if outcome.changedOtherItems {
@@ -371,7 +409,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             bundleType = type.identifier
         }
         return FileDetails(
-            modified: item.contentModificationDate ?? nil, created: item.creationDate ?? nil, bundleType: bundleType)
+            modified: item.contentModificationDate ?? nil, created: item.creationDate ?? nil, bundleType: bundleType,
+            isExecutable: isExecutable(item))
+    }
+
+    /// Whether macOS says this Mac's copy can be run. A folder never counts: it's opened, not run.
+    private static func isExecutable(_ item: NSFileProviderItem) -> Bool {
+        item.contentType != .folder && (item.fileSystemFlags ?? []).contains(.userExecutable)
     }
 
     private static func uploadProgress(for url: URL?) -> Progress {
@@ -394,6 +438,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             throw NSFileProviderError(.providerNotFound)
         }
         return try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
+    }
+
+    /// A temporary file holding these bytes, such as a link's target on its way to the server.
+    private func writtenTemporary(_ data: Data) throws -> URL {
+        let url = try temporaryFile()
+        try data.write(to: url)
+        return url
     }
 }
 

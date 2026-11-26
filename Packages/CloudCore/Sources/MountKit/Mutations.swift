@@ -77,26 +77,39 @@ public struct Mutations: Sendable {
 
     /// The name a change asks for, as the server has to hold it.
     private static func serverName(_ name: String, of id: String, store: SyncStore) throws -> String {
-        guard let item = try store.item(id: id), item.isFlattenedPackage else { return name }
-        return FlattenedPackage.renamed(item.name, to: name)
+        guard let item = try store.item(id: id) else { return name }
+        if item.isFlattenedPackage {
+            return FlattenedPackage.renamed(item.name, to: name)
+        }
+        // macOS calls a link by its name on the disk, and the server's always ends in `.rclonelink`.
+        return item.isLink ? LinkFile.serverName(name) : name
     }
 
-    /// Where a change really goes. macOS calling a package by its name on the disk isn't a rename,
-    /// and moving something onto itself isn't something a server can do.
+    /// Where a change really goes. macOS calling a package or a link by its name on the disk isn't
+    /// a rename, and moving something onto itself isn't something a server can do.
     private static func serverLocation(
         _ asked: (parentID: String, name: String)?, of id: String, store: SyncStore
     ) throws -> (parentID: String, name: String)? {
-        guard let asked, let item = try store.item(id: id), item.isFlattenedPackage else { return asked }
-        let name = FlattenedPackage.renamed(item.name, to: asked.name)
+        guard let asked, let item = try store.item(id: id), item.isFlattenedPackage || item.isLink else {
+            return asked
+        }
+        let name = try serverName(asked.name, of: id, store: store)
         return name == item.name && asked.parentID == item.parentID ? nil : (asked.parentID, name)
     }
 
     /// `Report.numbers` and `Report.numbers.pkgf` land on the disk under one name, so a folder
     /// can't hold both. macOS answers this by picking another name, so it's nothing for a person
-    /// to deal with, and it's checked before anything is recorded as a failure.
+    /// to deal with, and it's checked before anything is recorded as a failure. A link and a file
+    /// of its name are the same: `Kit.rclonelink` is `Kit` on the disk.
     private func checkNoTwin(
-        of name: String, isFolder: Bool, in parentID: String, id: String? = nil
+        of name: String, isFolder: Bool, in parentID: String, id: String? = nil, isLink: Bool = false
     ) throws {
+        let linkTwin = isLink
+            ? try store.child(of: parentID, named: LinkFile.shownName(name))
+            : try store.child(of: parentID, named: LinkFile.serverName(name)).flatMap { $0.isLink ? $0 : nil }
+        if let linkTwin, linkTwin.id != id {
+            throw NameTaken(path: try store.path(of: linkTwin.id), holder: linkTwin)
+        }
         guard let twin = try store.child(of: parentID, named: FlattenedPackage.twin(of: name)),
               twin.id != id
         else { return }
@@ -244,7 +257,8 @@ public struct Mutations: Sendable {
         }
         let saved = try store.recordModified(id: id, entry: fetched)
         try? store.markLocal(id: id, size: fetched.size ?? 0)
-        try? store.noteFinished(.downloaded, name: saved.name, size: fetched.size, now: clock())
+        try? store.noteFinished(
+            .downloaded, name: saved.name, size: fetched.size, now: clock(), bundle: store.bundlePath(of: saved.id))
         return saved
     }
 
@@ -308,6 +322,42 @@ public struct Mutations: Sendable {
 
     // MARK: Changing
 
+    /// A link a person made on this Mac, such as one inside a framework. It goes to the server as
+    /// `name.rclonelink` holding its target, through the same save as any file, and macOS goes on
+    /// calling it `name`. Nothing ever makes a real link on a server.
+    /// - Parameter contents: The target, as `LinkFile.contents(of:)` writes it.
+    public func createLink(
+        name: String, target: String, parentID: String, contents: URL, mayAlreadyExist: Bool
+    ) async throws -> SyncItem {
+        let serverName = LinkFile.serverName(name)
+        try checkWritable()
+        if !mayAlreadyExist {
+            try checkNoTwin(of: serverName, isFolder: false, in: parentID, isLink: true)
+        }
+        let saved = try await create(
+            name: serverName, parentID: parentID, isFolder: false, contents: contents,
+            mayAlreadyExist: mayAlreadyExist)
+        guard saved.isLink else {
+            return try store.recordLinkTarget(id: saved.id, target: target)
+        }
+        return saved
+    }
+
+    /// A link pointed somewhere new, saved over the file that holds it, as any edit is. Its item
+    /// stays a link, because macOS has a link there, unless a peer's version took the name.
+    public func changeLink(
+        id: String, target: String, baseVersion: String?, newLocation: (parentID: String, name: String)?,
+        contents: URL, failOnConflict: Bool, shownAt: (parentID: String, name: String)? = nil
+    ) async throws -> Outcome {
+        var outcome = try await modify(
+            id: id, baseVersion: baseVersion, newLocation: newLocation, contents: contents,
+            failOnConflict: failOnConflict, shownAt: shownAt)
+        if !outcome.item.isLink, !outcome.shouldFetchContent, outcome.item.id == id {
+            outcome.item = try store.recordLinkTarget(id: id, target: target)
+        }
+        return outcome
+    }
+
     /// Creates a file or folder.
     /// - Parameters:
     ///   - contents: The new file, or `nil` for a folder.
@@ -329,7 +379,8 @@ public struct Mutations: Sendable {
                 mayAlreadyExist: mayAlreadyExist, details: details)
         }
         if contents != nil {
-            try? store.noteFinished(.uploaded, name: item.name, size: item.size, now: clock())
+            try? store.noteFinished(
+                .uploaded, name: item.name, size: item.size, now: clock(), bundle: store.bundlePath(of: item.id))
         }
         if FlattenedPackage.isFlattened(name) {
             // The same document, from when it could only be offered as a folder.
@@ -430,9 +481,10 @@ public struct Mutations: Sendable {
         try checkWritable()
         try Self.checkMayTry(id: id, newName: newLocation?.name, store: store)
         if let newLocation {
+            let moving = try store.item(id: id)
             try checkNoTwin(
-                of: newLocation.name, isFolder: try store.item(id: id)?.kind == .directory,
-                in: newLocation.parentID, id: id)
+                of: newLocation.name, isFolder: moving?.kind == .directory,
+                in: newLocation.parentID, id: id, isLink: moving?.isLink == true)
         }
         // The new name, because that's the one in Finder now.
         let name = newLocation?.name ?? (try? store.item(id: id)?.name) ?? id
@@ -449,7 +501,9 @@ public struct Mutations: Sendable {
             throw await nameTaken(at: newLocation!, by: id)
         }
         if contents != nil {
-            try? store.noteFinished(.uploaded, name: outcome.item.name, size: outcome.item.size, now: clock())
+            try? store.noteFinished(
+                .uploaded, name: outcome.item.name, size: outcome.item.size, now: clock(),
+                bundle: store.bundlePath(of: outcome.item.id))
         }
         return outcome
     }
@@ -505,7 +559,9 @@ public struct Mutations: Sendable {
                 return Outcome(item: saved, changedOtherItems: true)
             }
         }
-        try? store.noteFinished(.uploaded, name: outcome.item.name, size: outcome.item.size, now: clock())
+        try? store.noteFinished(
+            .uploaded, name: outcome.item.name, size: outcome.item.size, now: clock(),
+            bundle: store.bundlePath(of: outcome.item.id))
         return outcome
     }
 
@@ -514,6 +570,41 @@ public struct Mutations: Sendable {
     public static func localChange(id: String, baseVersion: String?, store: SyncStore) throws -> Outcome {
         guard let item = try store.item(id: id) else { throw store.missing(id) }
         return Outcome(item: item, shouldFetchContent: isNotBase(item, baseVersion))
+    }
+
+    /// Whether a change macOS sent needs the server: only a file whose permission to run differs
+    /// from what the server says. The extension connects only then, so everything else stays local.
+    public static func permissionChangeNeedsServer(id: String, isExecutable: Bool, store: SyncStore) -> Bool {
+        guard let item = try? store.item(id: id) else { return false }
+        return item.kind == .file && item.isExecutable != isExecutable
+    }
+
+    /// A change of permission alone, such as a person's `chmod +x`. Only a server that keeps file
+    /// details writes it. Any other server is never sent one: macOS can send this on its own, and on
+    /// a disk others use as it is, nothing but a person's edit may change it. So the answer is the
+    /// item as the server has it, and macOS takes the server's permission. A peer's newer version
+    /// isn't described by what this Mac saw, so it waits for that version instead.
+    public func setExecutable(id: String, to isExecutable: Bool, baseVersion: String?) async throws -> Outcome {
+        guard Self.permissionChangeNeedsServer(id: id, isExecutable: isExecutable, store: store), !isReadOnly(),
+              let item = try store.item(id: id)
+        else {
+            return try Self.localChange(id: id, baseVersion: baseVersion, store: store)
+        }
+        let path = try store.path(of: id)
+        let remote: RemoteItem? = try await recording(id: id, name: item.name) {
+            try await tracking(id, "modify") {
+                do {
+                    return try await backend.setExecutable(path, to: isExecutable, baseVersion: baseVersion)
+                } catch RemoteError.versionMismatch {
+                    return nil
+                }
+            }
+        }
+        guard let remote, remote.kind == .file else {
+            return try Self.localChange(id: id, baseVersion: baseVersion, store: store)
+        }
+        let saved = try store.recordModified(id: id, entry: remote)
+        return Outcome(item: saved, shouldFetchContent: Self.isNotBase(saved, baseVersion))
     }
 
     /// Whether the bytes on this Mac are something other than this item's version. macOS has to
@@ -653,6 +744,8 @@ public struct Mutations: Sendable {
             if try store.isRecovering() { throw SyncError.recovering }
             return
         }
+        // Worked out before it goes, while the bundle it was in is still on record.
+        let bundle = store.bundlePath(of: id)
         try await recording(id: id, name: item.name) {
             try await tracking(id, "delete") {
                 let path = try store.path(of: id)
@@ -660,6 +753,6 @@ public struct Mutations: Sendable {
                 try store.recordDeleted(id: id)
             }
         }
-        try? store.noteFinished(.deleted, name: item.name, size: item.size, now: clock())
+        try? store.noteFinished(.deleted, name: item.name, size: item.size, now: clock(), bundle: bundle)
     }
 }

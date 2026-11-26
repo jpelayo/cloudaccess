@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -82,11 +83,15 @@ type detailsBundle struct {
 
 // detailsContent describes these exact bytes, and is written new on every save.
 type detailsContent struct {
-	Modified  string         `json:"modified,omitempty"`
-	Size      int64          `json:"size"`
-	SHA256    string         `json:"sha256,omitempty"`
-	Bundle    *detailsBundle `json:"bundle,omitempty"`
-	Describes detailsVersion `json:"describes"`
+	Modified string         `json:"modified,omitempty"`
+	Size     int64          `json:"size"`
+	SHA256   string         `json:"sha256,omitempty"`
+	Bundle   *detailsBundle `json:"bundle,omitempty"`
+	// Executable says these bytes can be run, as a program inside an app has to be. WebDAV keeps no
+	// permissions, so without it an app arrives and won't open. A build that doesn't know it
+	// ignores it.
+	Executable bool           `json:"executable,omitempty"`
+	Describes  detailsVersion `json:"describes"`
 }
 
 // detailsBody is what an encrypted drive seals, so the server learns nothing new.
@@ -115,6 +120,8 @@ type knownDetails struct {
 	Created    time.Time
 	SHA256     string
 	BundleType string
+	// Executable is true only when the content details describe this version.
+	Executable bool
 	// Item is kept for carrying forward when a save replaces the file.
 	Item json.RawMessage
 	// Length is how big the value was, which this server is then known to keep.
@@ -126,6 +133,8 @@ type fileInput struct {
 	Modified   time.Time
 	Created    time.Time
 	BundleType string
+	// Executable says the saving device's copy can be run.
+	Executable bool
 }
 
 // stageInfo is what staging learned about the bytes it sent.
@@ -133,6 +142,9 @@ type stageInfo struct {
 	SHA256   string
 	Size     int64
 	Modified time.Time
+	// The permissions the server gave the upload, where it keeps real ones.
+	Mode    os.FileMode
+	HasMode bool
 }
 
 // readDetails checks a property read from the server, which is untrusted. Anything that fails is
@@ -190,6 +202,7 @@ func (d *drive) readDetails(entry rawEntry) (knownDetails, bool) {
 		if isSHA256(content.SHA256) {
 			known.SHA256 = content.SHA256
 		}
+		known.Executable = content.Executable
 		if bundle := content.Bundle; outer.Kind == "bundle" && bundle != nil && bundle.StoredAs == bundleStoredAs &&
 			len(bundle.Type) <= maxBundleType {
 			known.BundleType = bundle.Type
@@ -353,6 +366,10 @@ func (item *remoteItem) applyDetails(known knownDetails, keep bool) {
 	}
 	item.SHA256 = known.SHA256
 	item.BundleType = known.BundleType
+	// Only where the server keeps no permissions of its own, which always win.
+	if known.Executable {
+		item.Executable = true
+	}
 	// A long name kept in short form on an encrypted drive is shown in full, when the details say
 	// it and it hashes back to the name on the server.
 	if full, ok := shownName(known.Item, path.Base(item.Path)); ok {
@@ -380,9 +397,10 @@ func (d *drive) describeFile(
 		modified = staged.Modified
 	}
 	content := &detailsContent{
-		Size:      item.Size,
-		SHA256:    staged.SHA256,
-		Describes: detailsVersion{ETag: entry.ETag, StoredSize: entry.Size},
+		Size:       item.Size,
+		SHA256:     staged.SHA256,
+		Executable: input.Executable,
+		Describes:  detailsVersion{ETag: entry.ETag, StoredSize: entry.Size},
 	}
 	if !modified.IsZero() {
 		content.Modified = modified.UTC().Format(time.RFC3339Nano)
@@ -496,6 +514,73 @@ func (d *drive) nameMoved(ctx context.Context, p, raw string, moved *remoteItem)
 	if known, ok := d.readDetails(entry); ok {
 		moved.applyDetails(known, !d.readOnly)
 	}
+}
+
+// setExecutable records that a file can now be run, or no longer can, when that's all a person
+// changed. On WebDAV that's in the file's details, which never touch the file. A server that keeps
+// real permissions is never sent a change of permission alone: macOS can send one on its own, and
+// on a disk others use as it is, nothing but a person's edit may change it. There, as on a server
+// that keeps no details, nothing is written, and the server's answer is what the Mac takes.
+func (d *drive) setExecutable(ctx context.Context, p, baseVersion string, executable bool) (remoteItem, error) {
+	p = cleanPath(p)
+	keeper, keepsProperties := d.server.(detailsKeeper)
+	if !keepsProperties || d.unsafe || !d.keepsDetails(ctx) {
+		return d.stat(ctx, p)
+	}
+	raw := d.rawFile(p)
+	var result remoteItem
+	err := d.withClaims(ctx, []string{raw}, func(stillHeld func() error) error {
+		entry, err := keeper.statWithDetails(ctx, raw)
+		if err != nil {
+			return err
+		}
+		item, ok := d.itemFromRaw(entry, parentPath(p))
+		if !ok {
+			return errors.New("this item can't be decrypted")
+		}
+		result = item
+		if entry.IsDirectory || entry.ETag == "" || item.Executable == executable {
+			return nil
+		}
+		// Only the version macOS has, so a peer's newer save isn't described by what this Mac saw.
+		if baseVersion == "" || item.Version != baseVersion {
+			return errPeerChanged
+		}
+		kind, body, found := d.openDetails(entry)
+		content := &detailsContent{Size: item.Size, Describes: detailsVersion{ETag: entry.ETag, StoredSize: entry.Size}}
+		if found && body.Content != nil && d.contentDescribes(body.Content, entry) {
+			copied := *body.Content
+			content = &copied
+		} else {
+			kind = "file"
+			if strings.HasSuffix(p, flattenedSuffix) {
+				kind = "bundle"
+				content.Bundle = &detailsBundle{StoredAs: bundleStoredAs}
+			}
+		}
+		content.Executable = executable
+		limit := maxDetailsBytes
+		if known, ok := d.readDetails(entry); ok {
+			limit = known.Length
+		}
+		value, err := d.encodeDetails(kind, content, body.Item, limit)
+		if err != nil {
+			return err
+		}
+		if err := stillHeld(); err != nil {
+			return err
+		}
+		if err := keeper.setDetails(ctx, raw, false, value); err != nil {
+			return err
+		}
+		entry.Details = value
+		if known, ok := d.readDetails(entry); ok {
+			result.applyDetails(known, !d.readOnly)
+		}
+		result.Executable = executable
+		return nil
+	})
+	return result, err
 }
 
 // detailsFailure names what went wrong, without any name or path, for the log.

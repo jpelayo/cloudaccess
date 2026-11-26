@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -62,6 +63,22 @@ type rawEntry struct {
 	ETag        string
 	// Details is this app's own property, as the server sent it. Only WebDAV keeps one.
 	Details string
+	// Mode is the item's permissions, on a server that keeps real ones. Only SFTP does, and it
+	// comes in the listing it already sends, so reading it costs no request.
+	Mode    os.FileMode
+	HasMode bool
+}
+
+// modeKeeper is a server that keeps real permissions. Only SFTP does.
+type modeKeeper interface {
+	// setMode sets a file's permissions. It's only used on an upload this device is about to put
+	// in place, never on a file that's already there.
+	setMode(ctx context.Context, rawPath string, mode os.FileMode) error
+}
+
+// runnable says whether permissions let a file's owner run it.
+func runnable(mode os.FileMode) bool {
+	return mode&0o100 != 0
 }
 
 // versionID turns a server's version evidence into a fixed-size ID. macOS stores it as the
@@ -127,6 +144,10 @@ func (d *drive) itemFromRaw(entry rawEntry, dir string) (remoteItem, bool) {
 	if !entry.Modified.IsZero() {
 		item.ModifiedNS = entry.Modified.UnixNano()
 	}
+	// The server's own permissions are the only word on a server that keeps them.
+	if entry.HasMode && !entry.IsDirectory {
+		item.Executable = runnable(entry.Mode)
+	}
 	if known, ok := d.readDetails(entry); ok {
 		// A read-only drive never saves, so it has nothing to carry forward.
 		item.applyDetails(known, !d.readOnly)
@@ -167,6 +188,7 @@ func (d *drive) serverList(ctx context.Context, dir string) ([]remoteItem, error
 			items = append(items, item)
 		}
 	}
+	d.withLinkTargets(ctx, items)
 	return items, nil
 }
 
@@ -189,6 +211,7 @@ func (d *drive) serverStatEntry(ctx context.Context, p string) (remoteItem, rawE
 	if !ok {
 		return remoteItem{}, rawEntry{}, errors.New("this item can't be decrypted")
 	}
+	d.withLinkTarget(ctx, &item)
 	return item, entry, nil
 }
 
