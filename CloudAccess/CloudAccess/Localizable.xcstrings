@@ -5393,6 +5393,36 @@
           }
         }
       }
+    },
+    "Check for Changes Now" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Buscar cambios ahora"
+          }
+        }
+      }
+    },
+    "Background opacity" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Opacidad del fondo"
+          }
+        }
+      }
+    },
+    "Higher reads better over what's behind" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Más alta, se lee mejor sobre lo que hay detrás"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

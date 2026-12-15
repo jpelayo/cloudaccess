@@ -17,6 +17,7 @@ struct SettingsView: View {
     @State private var language = AppLanguage.chosen()
     /// Apple reads the language at launch, so a new choice waits for a restart.
     @State private var languageChanged = false
+    @AppStorage(WindowBackdrop.opacityKey) private var backdropOpacity = 0.0
 
     private var languageChoice: Binding<AppLanguage> {
         Binding {
@@ -204,6 +205,12 @@ struct SettingsView: View {
                                 .buttonStyle(.pill)
                         }
                     }
+                }
+                IconRow("circle.lefthalf.filled", "Background opacity", subtitle: "Higher reads better over what's behind") {
+                    Slider(value: $backdropOpacity, in: 0...1)
+                        .labelsHidden()
+                        .accessibilityLabel("Background opacity")
+                        .inColumn(Pane.valueColumn)
                 }
                 IconRow("square.and.arrow.up.on.square", "Export drives", subtitle: "Drives and passwords, in one encrypted file") {
                     Button("Export…") {

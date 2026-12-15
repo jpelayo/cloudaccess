@@ -274,6 +274,16 @@ struct StatusPanelView: View {
                 OverallPill { connection in
                     panel.leave { AppWindows.showDrive(connection, .information, drives: drives) }
                 }
+                Button {
+                    Task { await drives.checkNow() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .symbolEffect(.rotate, options: .repeat(.continuous), isActive: drives.isCheckingNow)
+                }
+                .buttonStyle(.icon)
+                .disabled(drives.isCheckingNow || drives.connections.isEmpty)
+                .help("Check for Changes Now")
+                .accessibilityLabel("Check for Changes Now")
                 Button("Add Drive", systemImage: "plus") {
                     panel.leave { AppWindows.showAddDrive(drives: drives) }
                 }

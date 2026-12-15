@@ -631,6 +631,10 @@ final class Drives {
 
     private var isPolling = false
     private var pollAgain = false
+    /// Polls finished since launch, so a check asked for during a poll knows when its own is done.
+    @ObservationIgnored private var pollRuns = 0
+    /// While a check someone asked for from the panel runs.
+    private(set) var isCheckingNow = false
     private var lastHousekeeping: [UUID: Date] = [:]
     private var lastReconcile: [UUID: Date] = [:]
     @ObservationIgnored private var lastTrashPass: [UUID: Date] = [:]
@@ -855,8 +859,23 @@ final class Drives {
         repeat {
             pollAgain = false
             await pollDrives(force: forced)
+            pollRuns += 1
             forced = true
         } while pollAgain
+    }
+
+    /// Checks every folder of every drive now, for a person who knows something changed on
+    /// another device. It only reads, so on SFTP it changes nothing on the server.
+    func checkNow() async {
+        guard !isCheckingNow else { return }
+        isCheckingNow = true
+        defer { isCheckingNow = false }
+        // A poll already running didn't look at everything, so the one queued after it is ours.
+        let target = pollRuns + (isPolling ? 2 : 1)
+        await pollOnce(force: true)
+        while pollRuns < target, isPolling {
+            try? await Task.sleep(for: .milliseconds(250))
+        }
     }
 
     /// Reads whether this Mac has a tailnet address. Tailscale coming or going counts as a change

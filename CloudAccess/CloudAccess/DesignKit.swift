@@ -392,9 +392,27 @@ struct RowSwitch: View {
     }
 }
 
-/// The blurred surface a window sits on. A window with no frame needs the blur itself rounded,
-/// because SwiftUI can't clip what's behind the window.
-struct WindowBackdrop: NSViewRepresentable {
+/// The surface a window sits on: the blur, with the window's own color over it as opaque as the
+/// person chose in Settings, because over a bright page the blur alone can be hard to read.
+struct WindowBackdrop: View {
+    /// The Settings key, from 0 (the blur alone) to 1 (solid).
+    static let opacityKey = "backdropOpacity"
+
+    var cornerRadius: CGFloat = 0
+    @AppStorage(Self.opacityKey) private var opacity = 0.0
+
+    var body: some View {
+        BlurSurface(cornerRadius: cornerRadius)
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .fill(Color(nsColor: .windowBackgroundColor).opacity(min(max(opacity, 0), 1)))
+            }
+    }
+}
+
+/// The blurred surface. A window with no frame needs the blur itself rounded, because SwiftUI
+/// can't clip what's behind the window.
+private struct BlurSurface: NSViewRepresentable {
     var cornerRadius: CGFloat = 0
 
     func makeNSView(context: Context) -> NSVisualEffectView {
